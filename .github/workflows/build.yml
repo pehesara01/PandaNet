@@ -1,0 +1,42 @@
+name: build-windows
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Test
+        run: dotnet test PandaNet.sln -c Release
+
+      - name: Publish
+        run: >
+          dotnet publish src/PandaNet -c Release -r win-x64 --self-contained true
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:PublishTrimmed=true -p:EnableCompressionInSingleFile=true
+          -o publish/win64
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "publish/win64/PandaNet.exe","README.md","LICENSE" -DestinationPath "PandaNet-win64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PandaNet-win64
+          path: PandaNet-win64.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: PandaNet-win64.zip

@@ -1,0 +1,186 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:PandaNet.ViewModels"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d" d:DesignWidth="1000" d:DesignHeight="680"
+        x:Class="PandaNet.Views.MainWindow"
+        x:DataType="vm:MainViewModel"
+        Title="PandaNet — Xray VPN Client"
+        Icon="avares://PandaNet/Assets/icon.ico"
+        Width="1000" Height="680" MinWidth="880" MinHeight="600"
+        Background="{StaticResource BgBrush}"
+        FontFamily="Inter, Segoe UI"
+        Closing="OnWindowClosing">
+
+  <Grid RowDefinitions="Auto,*,Auto,Auto">
+
+    <!-- ================= Header ================= -->
+    <Border Grid.Row="0" Background="#0E1526"
+            BorderBrush="{StaticResource StrokeBrush}" BorderThickness="0,0,0,1" Padding="18,10">
+      <Grid ColumnDefinitions="Auto,*,Auto">
+        <StackPanel Orientation="Horizontal" Spacing="12">
+          <Image Source="avares://PandaNet/Assets/logo_64.png" Width="38" Height="38" />
+          <StackPanel VerticalAlignment="Center">
+            <TextBlock Text="PandaNet" FontSize="19" FontWeight="Bold" />
+            <TextBlock Text="Xray-powered VPN client" FontSize="11" Foreground="{StaticResource MutedBrush}" />
+          </StackPanel>
+        </StackPanel>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+          <Border Classes="pill">
+            <TextBlock Text="{Binding CoreStatus}" />
+          </Border>
+          <ToggleButton Classes="btn" Content="Logs" IsChecked="{Binding ShowLogs}" />
+          <Button Classes="iconbtn" Content="Settings" Click="OnSettingsClick" />
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- ================= Body ================= -->
+    <Grid Grid.Row="1" ColumnDefinitions="330,*" Margin="16,14,16,0">
+
+      <!-- Connection panel -->
+      <Border Grid.Column="0" Classes="panel" Padding="18">
+        <StackPanel Spacing="14">
+          <TextBlock Text="CONNECTION" FontSize="11" FontWeight="SemiBold"
+                     Foreground="{StaticResource MutedBrush}" />
+
+          <Border Classes="card" Padding="14">
+            <StackPanel>
+              <TextBlock Text="{Binding SelectedServer.DisplayName}" FontSize="17" FontWeight="SemiBold"
+                         TextTrimming="CharacterEllipsis"
+                         Foreground="{StaticResource TextBrush}" />
+              <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                <Border Classes="chip vless" IsVisible="{Binding SelectedServer.IsVless}">
+                  <TextBlock Text="{Binding SelectedServer.ProtocolBadge}" />
+                </Border>
+                <Border Classes="chip vmess" IsVisible="{Binding SelectedServer.IsVmess}">
+                  <TextBlock Text="{Binding SelectedServer.ProtocolBadge}" />
+                </Border>
+                <Border Classes="chip trojan" IsVisible="{Binding SelectedServer.IsTrojan}">
+                  <TextBlock Text="{Binding SelectedServer.ProtocolBadge}" />
+                </Border>
+                <Border Classes="chip ss" IsVisible="{Binding SelectedServer.IsSs}">
+                  <TextBlock Text="{Binding SelectedServer.ProtocolBadge}" />
+                </Border>
+                <TextBlock Text="{Binding SelectedServer.EndpointText}" FontSize="11.5"
+                           Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" />
+              </StackPanel>
+            </StackPanel>
+          </Border>
+
+          <Button Classes="bigbtn" Classes.connected="{Binding IsConnected}"
+                  Command="{Binding ToggleConnectionCommand}"
+                  Content="{Binding ConnectButtonText}"
+                  HorizontalAlignment="Stretch" />
+
+          <TextBlock Text="{Binding UptimeText}" FontSize="24" FontWeight="Bold"
+                     HorizontalAlignment="Center"
+                     Foreground="{StaticResource GreenBrush}"
+                     IsVisible="{Binding IsConnected}" />
+
+          <Grid ColumnDefinitions="*,8,*">
+            <Button Grid.Column="0" Classes="btn" Content="Best Server"
+                    Command="{Binding ConnectBestCommand}" HorizontalAlignment="Stretch" />
+            <Button Grid.Column="2" Classes="btn" Content="Ping All"
+                    Command="{Binding PingAllCommand}" HorizontalAlignment="Stretch" />
+          </Grid>
+
+          <Border Classes="card" Padding="12">
+            <StackPanel Spacing="4">
+              <TextBlock Text="LOCAL PROXY" FontSize="10" FontWeight="SemiBold"
+                         Foreground="{StaticResource MutedBrush}" />
+              <TextBlock Text="{Binding LocalProxyText}" FontSize="12.5" FontFamily="Cascadia Mono, Consolas, monospace" />
+            </StackPanel>
+          </Border>
+
+          <Button Classes="btn" Content="Refresh Subscriptions"
+                  Command="{Binding RefreshSubscriptionsCommand}" HorizontalAlignment="Stretch" />
+        </StackPanel>
+      </Border>
+
+      <!-- Server list -->
+      <Grid Grid.Column="1" RowDefinitions="Auto,*" Margin="12,0,0,0">
+        <Border Grid.Row="0" Classes="panel" Padding="10">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBox x:Name="LinkBox" Watermark="Paste share link here (vless:// vmess:// trojan:// ss://)"
+                     Margin="0,0,8,0" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+              <Button Classes="primary" Content="Add Link" Click="OnAddLinkClick" />
+              <Button Classes="btn" Content="Clipboard" Click="OnClipboardImportClick" />
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <ScrollViewer Grid.Row="1" Margin="0,10,0,0">
+          <ItemsControl ItemsSource="{Binding Servers}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:ServerItemViewModel">
+                <Border Classes="card servercard" Classes.selected="{Binding IsSelected}"
+                        Padding="12,10" Margin="0,0,0,8" Tapped="OnServerTapped">
+                  <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
+                    <Border Classes="chip vless" IsVisible="{Binding IsVless}">
+                      <TextBlock Text="{Binding ProtocolBadge}" />
+                    </Border>
+                    <Border Classes="chip vmess" IsVisible="{Binding IsVmess}">
+                      <TextBlock Text="{Binding ProtocolBadge}" />
+                    </Border>
+                    <Border Classes="chip trojan" IsVisible="{Binding IsTrojan}">
+                      <TextBlock Text="{Binding ProtocolBadge}" />
+                    </Border>
+                    <Border Classes="chip ss" IsVisible="{Binding IsSs}">
+                      <TextBlock Text="{Binding ProtocolBadge}" />
+                    </Border>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold"
+                                 TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding EndpointText}" FontSize="11"
+                                 Foreground="{StaticResource MutedBrush}" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <Border Grid.Column="2" Classes="pingchip"
+                            Classes.good="{Binding IsPingGood}"
+                            Classes.ok="{Binding IsPingOk}"
+                            Classes.bad="{Binding IsPingBad}">
+                      <TextBlock Text="{Binding PingText}" />
+                    </Border>
+                    <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <Button Classes="mini" Content="PING"
+                              Command="{Binding $parent[ItemsControl].((vm:MainViewModel)DataContext).PingOneCommand}"
+                              CommandParameter="{Binding}" />
+                      <Button Classes="mini danger" Content="DEL"
+                              Command="{Binding $parent[ItemsControl].((vm:MainViewModel)DataContext).DeleteServerCommand}"
+                              CommandParameter="{Binding}" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </ScrollViewer>
+      </Grid>
+    </Grid>
+
+    <!-- ================= Logs ================= -->
+    <Border Grid.Row="2" Classes="panel" Padding="8" Margin="16,10,16,0"
+            Height="170" IsVisible="{Binding ShowLogs}">
+      <ListBox ItemsSource="{Binding LogLines}"
+               FontFamily="Cascadia Mono, Consolas, monospace" FontSize="11" />
+    </Border>
+
+    <!-- ================= Footer ================= -->
+    <Border Grid.Row="3" Background="#0E1526" Margin="0,12,0,0"
+            BorderBrush="{StaticResource StrokeBrush}" BorderThickness="0,1,0,0" Padding="16,8">
+      <Grid ColumnDefinitions="Auto,Auto,*,Auto">
+        <Ellipse Width="9" Height="9" Fill="{StaticResource GreenBrush}"
+                 VerticalAlignment="Center" IsVisible="{Binding IsConnected}" />
+        <Ellipse Width="9" Height="9" Fill="#5D6A8C"
+                 VerticalAlignment="Center" IsVisible="{Binding !IsConnected}" />
+        <TextBlock Grid.Column="1" Text="{Binding StatusMessage}" Margin="10,0,0,0"
+                   FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        <TextBlock Grid.Column="3" Text="{Binding LocalProxyText}" FontSize="11"
+                   Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

@@ -1,0 +1,36 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{B9429E65-F9BE-495D-B89E-4E75F2E1A978}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PandaNet", "src\PandaNet\PandaNet.csproj", "{AB063C74-87A0-43C8-B8FC-BE2468A19D15}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{B7EB8F53-32CD-4905-9298-7D96979DB41E}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PandaNet.Tests", "tests\PandaNet.Tests\PandaNet.Tests.csproj", "{8D50F910-D855-485D-B06C-11E62177A919}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{AB063C74-87A0-43C8-B8FC-BE2468A19D15}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{AB063C74-87A0-43C8-B8FC-BE2468A19D15}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{AB063C74-87A0-43C8-B8FC-BE2468A19D15}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{AB063C74-87A0-43C8-B8FC-BE2468A19D15}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8D50F910-D855-485D-B06C-11E62177A919}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8D50F910-D855-485D-B06C-11E62177A919}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8D50F910-D855-485D-B06C-11E62177A919}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8D50F910-D855-485D-B06C-11E62177A919}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{AB063C74-87A0-43C8-B8FC-BE2468A19D15} = {B9429E65-F9BE-495D-B89E-4E75F2E1A978}
+		{8D50F910-D855-485D-B06C-11E62177A919} = {B7EB8F53-32CD-4905-9298-7D96979DB41E}
+	EndGlobalSection
+EndGlobal

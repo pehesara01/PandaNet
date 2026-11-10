@@ -1,0 +1,105 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:PandaNet.ViewModels"
+        xmlns:models="using:PandaNet.Models"
+        x:Class="PandaNet.Views.SettingsDialog"
+        x:DataType="vm:SettingsViewModel"
+        Title="PandaNet Settings"
+        Width="620" Height="620" MinWidth="540" MinHeight="480"
+        CanResize="True"
+        WindowStartupLocation="CenterOwner"
+        Background="{StaticResource BgBrush}"
+        FontFamily="Inter, Segoe UI">
+  <ScrollViewer>
+    <StackPanel Margin="18" Spacing="14">
+
+      <!-- Local ports -->
+      <Border Classes="panel" Padding="16">
+        <StackPanel Spacing="10">
+          <TextBlock Text="Local Proxy Ports" FontWeight="SemiBold" />
+          <Grid ColumnDefinitions="160,*" RowDefinitions="Auto,Auto">
+            <TextBlock Grid.Row="0" Text="SOCKS port" VerticalAlignment="Center" Margin="0,0,10,6" />
+            <NumericUpDown Grid.Row="0" Grid.Column="1" Value="{Binding Settings.SocksPort}"
+                           Minimum="1024" Maximum="65535" Increment="1" Margin="0,0,0,8" Height="36" />
+            <TextBlock Grid.Row="1" Text="HTTP port" VerticalAlignment="Center" Margin="0,0,10,6" />
+            <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding Settings.HttpPort}"
+                           Minimum="1024" Maximum="65535" Increment="1" Height="36" />
+          </Grid>
+          <CheckBox IsChecked="{Binding Settings.SetSystemProxyOnConnect}"
+                    Content="Set system proxy on connect" />
+        </StackPanel>
+      </Border>
+
+      <!-- App behaviour -->
+      <Border Classes="panel" Padding="16">
+        <StackPanel Spacing="10">
+          <TextBlock Text="Behaviour" FontWeight="SemiBold" />
+          <CheckBox IsChecked="{Binding Settings.HideToTrayOnClose}"
+                    Content="Hide to tray when window is closed" />
+          <CheckBox IsChecked="{Binding Settings.AutoCheckCoreUpdate}"
+                    Content="Check for Xray core updates on startup" />
+          <Grid ColumnDefinitions="160,*">
+            <TextBlock Text="Xray log level" VerticalAlignment="Center" Margin="0,0,10,0" />
+            <ComboBox SelectedItem="{Binding Settings.LogLevel}" ItemsSource="{Binding LogLevels}"
+                      HorizontalAlignment="Stretch" />
+          </Grid>
+        </StackPanel>
+      </Border>
+
+      <!-- Xray core -->
+      <Border Classes="panel" Padding="16">
+        <StackPanel Spacing="10">
+          <TextBlock Text="Xray Core" FontWeight="SemiBold" />
+          <TextBlock Text="{Binding CoreInfo}" FontSize="12.5"
+                     FontFamily="Cascadia Mono, Consolas, monospace"
+                     Foreground="{StaticResource AccentBrush}" />
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button Classes="btn" Content="Check Update" Command="{Binding CheckUpdateCommand}" />
+            <Button Classes="primary" Content="Download / Reinstall" Command="{Binding DownloadCoreCommand}" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <!-- Subscriptions -->
+      <Border Classes="panel" Padding="16">
+        <StackPanel Spacing="10">
+          <TextBlock Text="Subscriptions" FontWeight="SemiBold" />
+          <ItemsControl ItemsSource="{Binding Subs}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="models:SubscriptionInfo">
+                <Border Classes="card" Padding="10,8" Margin="0,0,0,8">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <StackPanel>
+                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                      <TextBlock Text="{Binding Url}" FontSize="11"
+                                 Foreground="{StaticResource MutedBrush}" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Classes="mini danger" Content="REMOVE"
+                            Command="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).RemoveSubscriptionCommand}"
+                            CommandParameter="{Binding}" />
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          <Grid ColumnDefinitions="160,*,160" RowDefinitions="Auto,Auto" ColumnSpacing="8">
+            <TextBlock Grid.Row="0" Text="Name" VerticalAlignment="Center" />
+            <TextBox Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding NewSubName}" />
+            <TextBlock Grid.Row="1" Text="URL" VerticalAlignment="Center" Margin="0,8,0,0" />
+            <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding NewSubUrl}" Margin="0,8,0,0" />
+            <Button Grid.Row="1" Grid.Column="2" Classes="btn" Content="Add" Command="{Binding AddSubscriptionCommand}"
+                    Margin="0,8,0,0" VerticalAlignment="Center" Height="36" />
+          </Grid>
+        </StackPanel>
+      </Border>
+
+      <!-- Buttons -->
+      <Grid ColumnDefinitions="*,Auto,8,Auto">
+        <TextBlock Text="{Binding StatusNote}" FontSize="11.5" VerticalAlignment="Center"
+                   Foreground="{StaticResource YellowBrush}" TextTrimming="CharacterEllipsis" />
+        <Button Grid.Column="1" Classes="btn" Content="Close" Command="{Binding CloseCommand}" />
+        <Button Grid.Column="3" Classes="primary" Content="Save" Command="{Binding SaveCommand}" />
+      </Grid>
+    </StackPanel>
+  </ScrollViewer>
+</Window>
