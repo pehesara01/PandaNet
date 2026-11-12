@@ -15,12 +15,14 @@ React + TypeScript frontend · Tauri 2 (Rust) backend · XTLS/Xray-core engine
 | 🔌 **One-tap connect** | Big glowing power button, animated connection states |
 | 🧬 **Official Xray core** | Bundled Xray-core (XTLS) — VLESS (XTLS-Vision, REALITY), Trojan, VMess, Shadowsocks · TCP / WS / gRPC |
 | 🔗 **Easy configs** | Paste `vless://` / `trojan://` / `vmess://` / `ss://` links or import a whole subscription URL |
+| 🛡️ **NetMod-parity TLS (v1.3)** | Auto certificate pinning — self-signed / SNI-fronted servers connect exactly like NetMod; valid certs stay strictly verified |
 | 📊 **Live stats** | Real-time download/upload speed graph, ping, uptime — measured by the Xray stats API |
 | 🌐 **System proxy** | Auto-sets Windows proxy on connect, restores your previous settings on disconnect |
 | 📈 **Usage tracking** | All-time + per-config traffic counters (stored locally only) |
-| 🚀 **Latency test** | TCP ping per server, "test all" button, smart sorting |
+| 🚀 **Latency test** | Real URL-test through each tunnel, "test all" button, smart sorting |
+| 🖥️ **Fullscreen UI (v1.3)** | Opens maximized · F11 borderless fullscreen · double-click titlebar · copy public IP |
 | 📍 **Tray friendly** | Minimizes to tray, connect/disconnect from the tray menu, single-instance |
-| 🎨 **Premium UI** | Dark glassmorphism, violet aurora, fully custom titlebar |
+| 🎨 **Premium UI** | Dark glassmorphism, drifting aurora, spring micro-interactions, staggered entrances, smooth spline charts |
 
 ## 🚀 Build it (Windows)
 
@@ -98,10 +100,28 @@ cd src-tauri
 cargo test -p pandanet-core
 ```
 
-- 10 unit tests: link parsers (VLESS/REALITY, Trojan, VMess, SS, IPv6), subscription decoder, config shape.
-- 1 integration test: boots **two real Xray processes** (client + server), pushes 10 MB through the
-  full VLESS tunnel, and verifies stats counters, poller deltas, latency tests and clean shutdown.
+- 39 unit tests: link parsers (VLESS/REALITY, Trojan, VMess, SS, IPv6, URI-form regression), certificate
+  pinning logic, subscription decoder, proxy self-heal, config shape + all option variants.
+- 6 integration tests booting **real Xray processes**, including:
+  - `freenet_selfsigned_autopin_e2e` — the classic free-net setup (self-signed cert + spoofed SNI)
+    connecting end-to-end with real internet traffic through the auto-pinned tunnel;
+  - `vision_flow_e2e_with_real_tls` — XTLS-Vision over TLS carrying real traffic;
+  - full stats/poller/latency/shutdown loop.
   (Needs an `xray` binary; on Windows set `PANDANET_XRAY_BIN=path\to\xray.exe`.)
+
+## 📜 Changelog
+
+- **1.3.0** — **The NetMod-parity release.** Auto certificate pinning (self-signed / SNI-fronted
+  servers connect like NetMod on modern Xray cores that removed `allowInsecure`), AsIs routing
+  (no more tunneled-DNS deadlocks on TCP-only servers), fullscreen experience (opens maximized,
+  F11, Esc, double-click titlebar, IP copy), full UI/UX motion overhaul (drifting aurora, staggered
+  entrances, spring micro-interactions, smooth spline charts, animated stat counters), ESC/modal
+  polish, 45 tests total.
+- **1.2.1** — Self-healing stale system proxy at launch, Windows Job Object core cleanup,
+  portable-sidecar resolution fix.
+- **1.2.0** — Real URL-test latency, stats API dashboard, advanced settings (mux, fragment, TFO,
+  routing modes), REALITY support.
+- **1.0.0** — First public release.
 
 ## 📝 Notes
 

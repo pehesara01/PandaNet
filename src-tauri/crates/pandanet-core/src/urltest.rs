@@ -60,7 +60,10 @@ pub fn test_server(
     let socks_port = free_port().map_err(|e| format!("no free port: {}", e))?;
 
     // lightweight instance: no stats, no api, no http inbound
-    let opts = BuildOpts { with_stats: false, ..opts };
+    let mut opts = BuildOpts { with_stats: false, ..opts };
+    // netmod parity: auto-pin self-signed / SNI-mismatched servers so the
+    // test measures the real tunnel instead of dying on TLS verification
+    crate::certpin::prepare_tls_mode(cfg, &mut opts);
     let conf = build_config(
         &ProxyTarget::Server(cfg.clone()),
         CorePorts { socks: socks_port, http: 0, api: 0 },

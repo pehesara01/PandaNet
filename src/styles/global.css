@@ -1796,3 +1796,376 @@ details.faq .faq-body {
   font-size: 11.5px;
   color: var(--muted);
 }
+
+/* ============================================================
+   v1.3 — MOTION & POLISH (next-level UX)
+   Everything below layers on top of the base system: richer
+   micro-interactions, staggered entrances, ambient motion —
+   all GPU-friendly (transform/opacity only) and fully disabled
+   under prefers-reduced-motion.
+   ============================================================ */
+
+/* ---------- smooth scrolling ---------- */
+html {
+  scroll-behavior: smooth;
+}
+
+/* ---------- ambient aurora drift ---------- */
+@keyframes aurora-drift {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  33%      { transform: translate3d(2.4%, -1.6%, 0) scale(1.06); }
+  66%      { transform: translate3d(-1.8%, 2.2%, 0) scale(1.03); }
+}
+.app-aurora::before {
+  content: "";
+  position: absolute;
+  inset: -12%;
+  background:
+    radial-gradient(640px 480px at 22% 28%, rgba(59, 130, 246, 0.14), transparent 62%),
+    radial-gradient(560px 520px at 76% 12%, rgba(56, 189, 248, 0.1), transparent 58%),
+    radial-gradient(700px 560px at 58% 84%, rgba(37, 99, 235, 0.12), transparent 60%);
+  animation: aurora-drift 26s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* ---------- logo: breathing glow ---------- */
+@keyframes logo-glow {
+  0%, 100% { filter: drop-shadow(0 4px 14px rgba(59, 130, 246, 0.45)); transform: scale(1); }
+  50%      { filter: drop-shadow(0 4px 22px rgba(59, 130, 246, 0.75)); transform: scale(1.03); }
+}
+.logo-mark {
+  animation: logo-glow 5s ease-in-out infinite;
+}
+
+/* ---------- sidebar nav: staggered entrance + micro-interactions ---------- */
+@keyframes nav-in {
+  from { opacity: 0; transform: translateX(-14px); }
+  to   { opacity: 1; transform: translateX(0); }
+}
+.nav-item {
+  animation: nav-in 0.44s cubic-bezier(0.2, 0.8, 0.3, 1) backwards;
+  overflow: hidden;
+}
+.nav-item:nth-child(1) { animation-delay: 0.05s; }
+.nav-item:nth-child(2) { animation-delay: 0.1s; }
+.nav-item:nth-child(3) { animation-delay: 0.15s; }
+.nav-item:nth-child(4) { animation-delay: 0.2s; }
+.nav-item:nth-child(5) { animation-delay: 0.25s; }
+.nav-item:nth-child(6) { animation-delay: 0.3s; }
+.nav-item svg {
+  transition: transform 0.22s cubic-bezier(0.3, 0.8, 0.4, 1.3), color 0.18s ease;
+}
+.nav-item:hover svg {
+  transform: scale(1.14) rotate(-3deg);
+}
+.nav-item:active svg {
+  transform: scale(0.92);
+}
+.nav-item.active svg {
+  color: var(--accent-light);
+  filter: drop-shadow(0 0 8px rgba(59, 130, 246, 0.7));
+}
+@keyframes nav-bar-in {
+  from { transform: scaleY(0); }
+  to   { transform: scaleY(1); }
+}
+.nav-item.active::before {
+  animation: nav-bar-in 0.32s cubic-bezier(0.2, 0.8, 0.3, 1.2);
+  transform-origin: center;
+}
+@keyframes badge-pop {
+  0%   { transform: scale(0); }
+  70%  { transform: scale(1.25); }
+  100% { transform: scale(1); }
+}
+.nav-badge {
+  animation: badge-pop 0.34s cubic-bezier(0.2, 0.8, 0.3, 1.3) backwards;
+}
+
+/* ---------- titlebar: gradient app name + fullscreen hint ---------- */
+.titlebar-title {
+  background: linear-gradient(92deg, #c9d7f2, #8fb3f7);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.titlebar-btn.fullscreen-on {
+  color: var(--accent-light);
+  background: rgba(59, 130, 246, 0.14);
+}
+
+/* ---------- page transition: layered fade + rise + polish ---------- */
+@keyframes page-in {
+  from { opacity: 0; transform: translateY(14px) scale(0.995); filter: blur(3px); }
+  to   { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+}
+.page {
+  animation: page-in 0.42s cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+/* ---------- status pill: entrance + live states ---------- */
+@keyframes pill-in {
+  from { opacity: 0; transform: translateY(-8px) scale(0.94); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+.status-pill {
+  animation: pill-in 0.4s cubic-bezier(0.2, 0.8, 0.3, 1.15) backwards;
+  transition: color 0.3s ease, border-color 0.3s ease, background 0.3s ease;
+}
+@keyframes pill-glow {
+  0%, 100% { box-shadow: 0 0 0 rgba(52, 211, 153, 0); }
+  50%      { box-shadow: 0 0 24px rgba(52, 211, 153, 0.25); }
+}
+.status-pill.connected {
+  animation: pill-in 0.4s cubic-bezier(0.2, 0.8, 0.3, 1.15) backwards, pill-glow 3s ease-in-out 0.4s infinite;
+}
+
+/* ---------- power stage: entrance pop + connecting amber rings ---------- */
+@keyframes power-in {
+  0%   { opacity: 0; transform: scale(0.86); }
+  60%  { opacity: 1; transform: scale(1.03); }
+  100% { opacity: 1; transform: scale(1); }
+}
+.power-stage {
+  animation: power-in 0.55s cubic-bezier(0.2, 0.8, 0.3, 1.1) backwards;
+}
+.power-stage .power-halo {
+  transition: opacity 0.4s ease;
+}
+.power-stage.connecting .power-halo {
+  border-color: rgba(251, 191, 36, 0.55);
+  animation: halo-expand 1.6s ease-out infinite;
+}
+.power-stage.connecting .power-halo:nth-child(2) {
+  animation-delay: 0.8s;
+}
+/* soft rotating glow under the button while connecting */
+@keyframes under-glow {
+  0%   { opacity: 0.4; transform: rotate(0deg) scale(1); }
+  50%  { opacity: 0.85; transform: rotate(180deg) scale(1.05); }
+  100% { opacity: 0.4; transform: rotate(360deg) scale(1); }
+}
+.power-stage.connecting::before {
+  content: "";
+  position: absolute;
+  inset: 14%;
+  border-radius: 50%;
+  background: conic-gradient(from 0deg, transparent, rgba(251, 191, 36, 0.16), transparent 30%);
+  animation: under-glow 2.2s linear infinite;
+  pointer-events: none;
+}
+.power-stage.connected::before {
+  content: "";
+  position: absolute;
+  inset: 12%;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(52, 211, 153, 0.12), transparent 70%);
+  animation: pill-glow 3.4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+/* ---------- config chip: entrance ---------- */
+@keyframes chip-in {
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.config-chip {
+  animation: chip-in 0.4s cubic-bezier(0.2, 0.8, 0.3, 1) 0.12s backwards;
+}
+.config-chip .chev {
+  transition: transform 0.2s ease;
+}
+.config-chip:hover .chev {
+  transform: translateX(3px);
+  color: var(--accent-light);
+}
+
+/* ---------- stat cards: staggered entrance + hover lift ---------- */
+@keyframes stat-in {
+  from { opacity: 0; transform: translateY(16px) scale(0.97); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+.stat-card {
+  animation: stat-in 0.5s cubic-bezier(0.2, 0.8, 0.3, 1.1) backwards;
+  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.3, 1.1), border-color 0.22s ease, box-shadow 0.22s ease;
+}
+.stat-card:nth-child(1) { animation-delay: 0.16s; }
+.stat-card:nth-child(2) { animation-delay: 0.23s; }
+.stat-card:nth-child(3) { animation-delay: 0.3s; }
+.stat-card:nth-child(4) { animation-delay: 0.37s; }
+.stat-card:hover {
+  transform: translateY(-3px);
+  border-color: rgba(59, 130, 246, 0.35);
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.4), 0 0 22px rgba(59, 130, 246, 0.08);
+}
+.stat-card:hover .stat-icon {
+  transform: scale(1.08) rotate(-3deg);
+}
+.stat-icon {
+  transition: transform 0.25s cubic-bezier(0.3, 0.8, 0.4, 1.3);
+}
+
+/* ---------- server cards: staggered entrance + selected glow ring ---------- */
+@keyframes card-in {
+  from { opacity: 0; transform: translateY(14px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.server-card {
+  animation: card-in 0.42s cubic-bezier(0.2, 0.8, 0.3, 1) backwards;
+}
+.server-card:hover .server-ava {
+  transform: scale(1.07);
+}
+.server-ava {
+  transition: transform 0.24s cubic-bezier(0.3, 0.8, 0.4, 1.3);
+}
+.server-card.selected .server-ava {
+  box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.5), 0 0 18px rgba(59, 130, 246, 0.25);
+}
+@keyframes check-pop {
+  0%   { transform: scale(0) rotate(-30deg); }
+  70%  { transform: scale(1.2) rotate(6deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+.selected-check {
+  animation: check-pop 0.36s cubic-bezier(0.2, 0.8, 0.3, 1.3);
+}
+
+/* ---------- primary button: shine sweep ---------- */
+.btn-primary {
+  position: relative;
+  overflow: hidden;
+}
+.btn-primary::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -80%;
+  width: 45%;
+  height: 100%;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.28), transparent);
+  transform: skewX(-18deg);
+  transition: left 0.5s ease;
+}
+.btn-primary:hover::after {
+  left: 130%;
+}
+.btn-primary:not(:disabled):active {
+  transform: translateY(0) scale(0.97);
+}
+
+/* ---------- segmented control: smooth thumb ---------- */
+.seg-btn {
+  position: relative;
+  z-index: 1;
+}
+.seg-btn.active {
+  animation: seg-pop 0.28s cubic-bezier(0.2, 0.8, 0.3, 1.2);
+}
+@keyframes seg-pop {
+  0%  { transform: scale(0.94); }
+  60% { transform: scale(1.03); }
+  100% { transform: scale(1); }
+}
+
+/* ---------- toggle: glow pop when switching on ---------- */
+.toggle.on {
+  animation: toggle-on-glow 0.4s ease;
+}
+@keyframes toggle-on-glow {
+  0%   { box-shadow: 0 0 0 rgba(59, 130, 246, 0); }
+  50%  { box-shadow: 0 0 22px rgba(59, 130, 246, 0.75); }
+  100% { box-shadow: 0 0 14px rgba(59, 130, 246, 0.4); }
+}
+
+/* ---------- toasts: spring slide + icon pop ---------- */
+@keyframes toast-in {
+  0%   { opacity: 0; transform: translateX(46px) scale(0.95); }
+  60%  { opacity: 1; transform: translateX(-4px) scale(1.01); }
+  100% { opacity: 1; transform: translateX(0) scale(1); }
+}
+.toast {
+  animation: toast-in 0.42s cubic-bezier(0.2, 0.8, 0.3, 1.1);
+}
+@keyframes toast-icon-pop {
+  0%   { transform: scale(0.4); }
+  60%  { transform: scale(1.25); }
+  100% { transform: scale(1); }
+}
+.toast svg {
+  animation: toast-icon-pop 0.4s cubic-bezier(0.2, 0.8, 0.3, 1.3) 0.08s backwards;
+}
+
+/* ---------- empty state: floating icon ---------- */
+@keyframes float-soft {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-7px); }
+}
+.empty-icon {
+  animation: float-soft 3.6s ease-in-out infinite;
+}
+
+/* ---------- guide steps / store cards: entrance stagger ---------- */
+.guide-step,
+.store-card {
+  animation: card-in 0.45s cubic-bezier(0.2, 0.8, 0.3, 1) backwards;
+}
+.store-card:nth-child(1), .guide-step:nth-child(1) { animation-delay: 0.05s; }
+.store-card:nth-child(2), .guide-step:nth-child(2) { animation-delay: 0.12s; }
+.store-card:nth-child(3), .guide-step:nth-child(3) { animation-delay: 0.19s; }
+.guide-step:nth-child(4) { animation-delay: 0.26s; }
+.guide-step:nth-child(5) { animation-delay: 0.33s; }
+
+/* ---------- traffic chart: fade in + breathing legend dots ---------- */
+.traffic-canvas-wrap {
+  animation: fade-in 0.6s ease 0.2s backwards;
+}
+@keyframes leg-breathe {
+  0%, 100% { box-shadow: 0 0 6px rgba(96, 165, 250, 0.45); }
+  50%      { box-shadow: 0 0 14px rgba(96, 165, 250, 0.9); }
+}
+.leg-dot.down { animation: leg-breathe 2.6s ease-in-out infinite; }
+.leg-dot.up   { animation: leg-breathe 2.6s ease-in-out 1.3s infinite; }
+
+/* ---------- settings groups: entrance ---------- */
+.settings-group {
+  animation: card-in 0.45s cubic-bezier(0.2, 0.8, 0.3, 1) backwards;
+}
+.settings-group:nth-of-type(2) { animation-delay: 0.06s; }
+.settings-group:nth-of-type(3) { animation-delay: 0.12s; }
+.settings-group:nth-of-type(4) { animation-delay: 0.18s; }
+.settings-group:nth-of-type(5) { animation-delay: 0.24s; }
+
+/* ---------- latency badge: pop on value change ---------- */
+@keyframes badge-value-pop {
+  0%  { transform: scale(1); }
+  40% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+.latency-badge.good,
+.latency-badge.mid,
+.latency-badge.bad {
+  animation: badge-value-pop 0.3s ease;
+}
+
+/* ---------- animated number: subtle glow while counting ---------- */
+.stat-value.animating {
+  text-shadow: 0 0 18px rgba(96, 165, 250, 0.35);
+}
+
+/* ---------- fullscreen mode: hide rounded frame feel ---------- */
+body.is-fullscreen .titlebar {
+  background: rgba(4, 7, 15, 0.6);
+}
+
+/* ---------- reduced motion: kill all ambient animation ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

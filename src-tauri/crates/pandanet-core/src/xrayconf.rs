@@ -125,19 +125,16 @@ fn is_vision_flow(cfg: &ServerConfig) -> bool {
 fn stream_settings(cfg: &ServerConfig, opts: &BuildOpts) -> Value {
     let mut ss = json!({ "network": cfg.network });
 
-    let insecure = cfg.meta.allow_insecure || opts.allow_insecure;
-
     match cfg.security.as_str() {
         "tls" => {
             let mut tls = json!({
                 "serverName": cfg.sni.clone().unwrap_or_else(|| cfg.host.clone()),
             });
-            // Xray v26 REMOVED allowInsecure. Skip-verify is implemented by
-            // pinning the server certificate fingerprint instead.
-            if insecure {
-                if let Some(pcs) = &opts.pinned_cert_sha256 {
-                    tls["pinnedPeerCertSha256"] = json!(pcs);
-                }
+            // Xray v26 REMOVED allowInsecure. Skip-verify (explicit or the
+            // v1.3 auto-pin for self-signed / SNI-mismatched servers) is
+            // implemented by pinning the server certificate fingerprint.
+            if let Some(pcs) = &opts.pinned_cert_sha256 {
+                tls["pinnedPeerCertSha256"] = json!(pcs);
             }
             if let Some(fp) = &cfg.meta.fingerprint {
                 tls["fingerprint"] = json!(fp);
@@ -438,7 +435,16 @@ pub fn build_config(
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": {
-            "domainStrategy": "IPIfNonMatch",
+            // AsIs (the NetMod / v2rayN default): domains are never
+            // resolved locally for rule matching. Connections sent to
+            // the proxy keep their hostname and are resolved by the
+            // SERVER — no local DNS query, no dependency on the tunnel
+            // relaying UDP DNS, and no "failed to resolve ip" routing
+            // deadlocks (IPIfNonMatch forced every domain through a
+            // tunneled 1.1.1.1 lookup first, which hard-fails on
+            // TCP-only servers). Literal IP targets (192.168.x …)
+            // still match the private-bypass rule directly.
+            "domainStrategy": "AsIs",
             "rules": rules,
         },
     });
@@ -493,6 +499,10 @@ pub fn build_test_server_config(port: u16, uuid: &str) -> Value {
 /// the integration test to prove the client emits the flow correctly, which
 /// real-world servers require.
 pub fn build_test_server_config_tls(port: u16, uuid: &str, flow: &str, cert: &str, key: &str) -> Value {
+    let mut client = json!({ "id": uuid });
+    if !flow.is_empty() {
+        client["flow"] = json!(flow);
+    }
     json!({
         "log": { "loglevel": "warning" },
         "inbounds": [{
@@ -501,7 +511,7 @@ pub fn build_test_server_config_tls(port: u16, uuid: &str, flow: &str, cert: &st
             "port": port,
             "protocol": "vless",
             "settings": {
-                "clients": [{ "id": uuid, "flow": flow }],
+                "clients": [client],
                 "decryption": "none"
             },
             "streamSettings": {
@@ -687,6 +697,19 @@ mod tests {
             out["outbounds"][0]["streamSettings"]["sockopt"]["tcpFastOpen"],
             json!(true)
         );
+    }
+
+    #[test]
+    fn routing_is_asis_no_local_dns_resolution() {
+        // NetMod parity (v1.3): IPIfNonMatch forced every domain through a
+        // tunneled DNS lookup before routing, which deadlocks on servers
+        // that don't relay UDP. AsIs keeps domains for the remote side.
+        let cfg = pandanet_cfg(None);
+        let out = build_config(&ProxyTarget::Server(cfg), CorePorts { socks: 1, http: 2, api: 3 }, BuildOpts::default());
+        assert_eq!(out["routing"]["domainStrategy"], json!("AsIs"));
+        // private bypass rule still present for literal IP targets
+        let rules = out["routing"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["outboundTag"] == json!("direct") && r["ip"].is_array()));
     }
 
     #[test]

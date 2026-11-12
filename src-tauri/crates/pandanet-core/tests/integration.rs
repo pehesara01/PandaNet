@@ -15,9 +15,9 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 use std::time::Duration;
 
+use pandanet_core::certpin;
 use pandanet_core::link::parse_link;
 use pandanet_core::process::{spawn_xray, xray_version};
 use pandanet_core::stats::{query_all, query_traffic, StatsPoller};
@@ -99,7 +99,7 @@ fn full_loop_with_real_xray() {
 
     // ---- local test HTTP origin on 18080 ----
     let http_port = 18080;
-    let origin = spawn_http_server(http_port, 5 * 1024 * 1024);
+    let _origin = spawn_http_server(http_port, 5 * 1024 * 1024);
 
     // ---- VLESS server xray on 20443 ----
     let uuid = "0f12aaaa-bbbb-cccc-dddd-eeeeffff1111";
@@ -298,15 +298,15 @@ fn vision_flow_e2e_with_real_tls() {
         eprintln!("SKIP: no xray binary found (set PANDANET_XRAY_BIN)");
         return;
     };
+    if !have_internet() {
+        eprintln!("SKIP: no direct internet access for the real-tunnel test");
+        return;
+    }
 
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let cert = fixtures.join("cert.pem");
     let key = fixtures.join("key.pem");
     assert!(cert.is_file() && key.is_file(), "test fixtures missing");
-
-    // local origin
-    let origin_port = 18081;
-    let _origin = spawn_http_server(origin_port, 512 * 1024);
 
     // VLESS + TLS + vision server on 20444
     let uuid = "0f12aaaa-bbbb-cccc-dddd-eeeeffff1111";
@@ -328,33 +328,39 @@ fn vision_flow_e2e_with_real_tls() {
     std::thread::sleep(Duration::from_millis(700));
     assert!(server.is_alive(), "vision server should stay alive");
 
-    // client with flow in the link
+    // client with flow in the link (allowInsecure=1 in the link exercises
+    // the auto-pin path against the self-signed fixture certificate)
     let link = format!(
         "vless://{}@127.0.0.1:20444?security=tls&sni=127.0.0.1&type=tcp&flow=xtls-rprx-vision&fp=chrome&allowInsecure=1#vision-e2e",
         uuid
     );
     let cfg = parse_link(&link).expect("parse vision link");
+    let mut opts = BuildOpts::default();
+    certpin::prepare_tls_mode(&cfg, &mut opts);
+    assert!(opts.pinned_cert_sha256.is_some(), "self-signed fixture cert must be auto-pinned");
     let client_dir = temp_dir("vision-client");
     let client_conf = client_dir.join("client.json");
     let ports = CorePorts { socks: 20818, http: 20819, api: 25491 };
-    let conf = build_config(&ProxyTarget::Server(cfg), ports, BuildOpts::default());
+    let conf = build_config(&ProxyTarget::Server(cfg), ports, opts);
     std::fs::write(&client_conf, serde_json::to_vec(&conf).unwrap()).unwrap();
     let client = spawn_xray(&xray, &client_conf, &client_dir.join("client.log")).expect("spawn vision client");
     std::thread::sleep(Duration::from_millis(900));
     assert!(client.is_alive(), "vision client should stay alive");
 
-    // real fetch through the tunnel
+    // REAL fetch through the tunnel — public target, so the private-IP
+    // bypass rule cannot steal it: the request must traverse
+    // VLESS + TLS + Vision + auto-pin end to end.
     let rt = tokio::runtime::Runtime::new().unwrap();
     let fetched = rt.block_on(async {
         let proxy = reqwest::Proxy::all("socks5h://127.0.0.1:20818").unwrap();
         let c = reqwest::Client::builder().proxy(proxy).timeout(Duration::from_secs(20)).build().unwrap();
-        c.get(format!("http://127.0.0.1:{}/big.bin", origin_port)).send().await
+        c.get("https://www.gstatic.com/generate_204").send().await
     });
     match fetched {
         Ok(resp) => {
-            let body = rt.block_on(async { resp.bytes().await.unwrap() });
-            println!("vision fetch len={}", body.len());
-            assert_eq!(body.len(), 512 * 1024, "vision tunnel should carry the payload");
+            let status = resp.status();
+            println!("vision tunnel fetch status={}", status.as_u16());
+            assert_eq!(status.as_u16(), 204, "vision tunnel should carry real traffic");
         }
         Err(e) => panic!(
             "VISION FLOW E2E FAILED: {e}\n--- client log ---\n{}\n--- server log ---\n{}",
@@ -363,9 +369,9 @@ fn vision_flow_e2e_with_real_tls() {
         ),
     }
 
-    // real URL test through this tunnel (the new latency metric)
+    // real URL test through this tunnel (the latency metric)
     let ms = rt
-        .block_on(async { latency::url_test(&format!("http://127.0.0.1:{}/big.bin", origin_port), 20818, Duration::from_secs(10)).await })
+        .block_on(async { latency::url_test("https://www.gstatic.com/generate_204", 20818, Duration::from_secs(10)).await })
         .expect("url test through vision tunnel");
     println!("url_test through vision tunnel: {}ms", ms);
     assert!(ms < 5000);
@@ -375,10 +381,145 @@ fn vision_flow_e2e_with_real_tls() {
     println!("VISION FLOW E2E PASSED (flow correctly emitted end-to-end)");
 }
 
+/// Public connectivity check — the "real tunnel" tests below push actual
+/// internet traffic through the VLESS tunnel (a loopback origin would be
+/// stolen by the client's private-IP bypass rule and never exercise the
+/// tunnel at all).
+fn have_internet() -> bool {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            latency::url_test_direct("https://www.gstatic.com/generate_204", Duration::from_secs(5)),
+        )
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+    })
+}
+
 // ---------------------------------------------------------------------
-// v1.2: the per-config URL-test module (temporary instance) against a real
-// VLESS server.
+// v1.3: THE user-scenario test — the "free net" / NetMod-style config:
+// a VLESS server with a SELF-SIGNED certificate behind a spoofed SNI
+// (sni=www.microsoft.com). Xray v26 removed allowInsecure, so strict
+// verification hard-fails — exactly why the same link worked in NetMod
+// (skip-verify) but not in PandaNet. prepare_tls_mode must auto-pin the
+// REAL server certificate and the tunnel must carry real traffic.
 // ---------------------------------------------------------------------
+
+#[test]
+fn freenet_selfsigned_autopin_e2e() {
+    let Some(xray) = find_xray() else {
+        eprintln!("SKIP: no xray binary found (set PANDANET_XRAY_BIN)");
+        return;
+    };
+    if !have_internet() {
+        eprintln!("SKIP: no direct internet access for the real-tunnel test");
+        return;
+    }
+
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let cert = fixtures.join("cert.pem");
+    let key = fixtures.join("key.pem");
+    assert!(cert.is_file() && key.is_file(), "test fixtures missing");
+
+    let uuid = "0f12aaaa-bbbb-cccc-dddd-eeeeffff1111";
+    let sport = 20446;
+
+    // server: VLESS + TLS with a SELF-SIGNED certificate (CN=127.0.0.1)
+    let server_dir = temp_dir("freenet-server");
+    let server_conf = server_dir.join("server.json");
+    std::fs::write(
+        &server_conf,
+        serde_json::to_vec(&build_test_server_config_tls(
+            sport,
+            uuid,
+            "",
+            cert.to_str().unwrap(),
+            key.to_str().unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let server = spawn_xray(&xray, &server_conf, &server_dir.join("server.log")).expect("spawn freenet server");
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(server.is_alive(), "freenet server should stay alive");
+
+    // client: the user's actual link shape — spoofed SNI, NO allowInsecure.
+    // Strict verification MUST fail here (self-signed + wrong name).
+    let link = format!(
+        "vless://{}@127.0.0.1:{}?security=tls&sni=www.microsoft.com&type=tcp&encryption=none&flow=none&fp=chrome#Panda-Main",
+        uuid, sport
+    );
+    let cfg = parse_link(&link).expect("parse freenet link");
+    assert_eq!(cfg.sni.as_deref(), Some("www.microsoft.com"));
+    assert!(!cfg.meta.allow_insecure, "link must not carry allowInsecure");
+
+    // the fix: auto-pin kicks in because strict verification fails
+    let mut opts = BuildOpts::default();
+    certpin::prepare_tls_mode(&cfg, &mut opts);
+    assert!(
+        opts.pinned_cert_sha256.is_some(),
+        "auto-pin must fetch + pin the real server certificate"
+    );
+
+    let ports = CorePorts { socks: 20828, http: 0, api: 0 };
+    let pin = opts.pinned_cert_sha256.clone().unwrap();
+    let conf = build_config(&ProxyTarget::Server(cfg), ports, BuildOpts { with_stats: false, ..opts });
+    assert_eq!(
+        conf["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+        serde_json::json!(pin),
+        "the pin must land in the generated xray config"
+    );
+
+    let client_dir = temp_dir("freenet-client");
+    let client_conf = client_dir.join("client.json");
+    std::fs::write(&client_conf, serde_json::to_vec(&conf).unwrap()).unwrap();
+    let client = spawn_xray(&xray, &client_conf, &client_dir.join("client.log")).expect("spawn freenet client");
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(client.is_alive(), "freenet client should stay alive: see log");
+
+    // REAL traffic through the tunnel (public target — private bypass
+    // must NOT steal it; it has to traverse VLESS+TLS+pin)
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ms = rt
+        .block_on(async { latency::url_test("https://www.gstatic.com/generate_204", ports.socks, Duration::from_secs(15)).await })
+        .unwrap_or_else(|e| {
+            panic!(
+                "FREENET AUTO-PIN E2E FAILED (this is the user's exact scenario): {e}\n--- client log ---\n{}\n--- server log ---\n{}",
+                std::fs::read_to_string(client_dir.join("client.log")).unwrap_or_default(),
+                std::fs::read_to_string(server_dir.join("server.log")).unwrap_or_default()
+            )
+        });
+    println!("freenet auto-pin tunnel latency: {}ms", ms);
+    assert!(ms < 15000);
+
+    client.kill();
+    server.kill();
+    println!("FREENET AUTO-PIN E2E PASSED (self-signed + spoofed SNI + auto-pinned, real traffic)");
+}
+
+// ---------------------------------------------------------------------
+// v1.3: valid public certificates must stay STRICT (no pin) — probe a
+// real HTTPS host through prepare_tls_mode with a config pointing at it.
+// ---------------------------------------------------------------------
+
+#[test]
+fn valid_public_cert_stays_strict() {
+    if !have_internet() {
+        eprintln!("SKIP: no direct internet access");
+        return;
+    }
+    // www.microsoft.com:443 has a valid public certificate
+    let cfg = parse_link("vless://u@www.microsoft.com:443?security=tls&sni=www.microsoft.com&type=tcp#strict")
+        .expect("parse");
+    let mut opts = BuildOpts::default();
+    certpin::prepare_tls_mode(&cfg, &mut opts);
+    assert!(
+        opts.pinned_cert_sha256.is_none(),
+        "valid public certificate must keep strict verification (no pin)"
+    );
+}
 
 #[test]
 fn urltest_module_e2e() {

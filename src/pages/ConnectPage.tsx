@@ -1,6 +1,7 @@
 import { ArrowDownToLine, ArrowUpFromLine, Activity, Clock, ChevronRight, Server } from "lucide-react";
 import PowerButton from "../components/PowerButton";
 import Sparkline from "../components/Sparkline";
+import AnimatedNumber from "../components/AnimatedNumber";
 import { ProtocolBadge } from "../components/Badges";
 import { useApp } from "../state/AppContext";
 import { fmtBytes, fmtDuration, fmtSpeed } from "../lib/format";
@@ -82,7 +83,9 @@ export default function ConnectPage({ onNav }: { onNav: (p: PageId) => void }) {
               <ArrowDownToLine />
             </div>
             <div>
-              <div className="stat-value">{fmtSpeed(stats.downBps)}</div>
+              <div className="stat-value">
+                <AnimatedNumber value={stats.downBps} format={fmtSpeed} />
+              </div>
               <div className="stat-label">Download</div>
             </div>
           </div>
@@ -91,7 +94,9 @@ export default function ConnectPage({ onNav }: { onNav: (p: PageId) => void }) {
               <ArrowUpFromLine />
             </div>
             <div>
-              <div className="stat-value">{fmtSpeed(stats.upBps)}</div>
+              <div className="stat-value">
+                <AnimatedNumber value={stats.upBps} format={fmtSpeed} />
+              </div>
               <div className="stat-label">Upload</div>
             </div>
           </div>
@@ -100,7 +105,12 @@ export default function ConnectPage({ onNav }: { onNav: (p: PageId) => void }) {
               <Activity />
             </div>
             <div>
-              <div className="stat-value">{status.pingMs !== null ? `${Math.round(status.pingMs)} ms` : "-- ms"}</div>
+              <div className="stat-value">
+                <AnimatedNumber
+                  value={status.pingMs ?? 0}
+                  format={(v) => (status.pingMs !== null ? `${Math.round(v)} ms` : "-- ms")}
+                />
+              </div>
               <div className="stat-label" title="Real URL test through the tunnel">Latency</div>
             </div>
           </div>
@@ -109,7 +119,13 @@ export default function ConnectPage({ onNav }: { onNav: (p: PageId) => void }) {
               <Clock />
             </div>
             <div>
-              <div className="stat-value">{stats.uptimeMs ? fmtDuration(stats.uptimeMs) : "--:--:--"}</div>
+              <div className="stat-value">
+                <AnimatedNumber
+                  value={Math.floor(stats.uptimeMs / 1000)}
+                  format={(v) => (v > 0 ? fmtDuration(v * 1000) : "--:--:--")}
+                  duration={280}
+                />
+              </div>
               <div className="stat-label">Uptime</div>
             </div>
           </div>

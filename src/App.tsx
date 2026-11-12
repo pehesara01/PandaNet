@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, XCircle, Info, X, Minus, Square } from "lucide-react";
+import { CheckCircle2, XCircle, Info, X, Minus, Square, Maximize2, Copy } from "lucide-react";
 import Sidebar from "./components/Sidebar";
 import ConnectPage from "./pages/ConnectPage";
 import ConfigsPage from "./pages/ConfigsPage";
@@ -14,8 +14,9 @@ export type PageId = "connect" | "configs" | "usage" | "store" | "guides" | "set
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 function Titlebar({ page }: { page: PageId }) {
-  const { settings } = useApp();
+  const { settings, toast, status } = useApp();
   const [maximized, setMaximized] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
 
   const minimize = useCallback(async () => {
     if (isTauri) {
@@ -28,6 +29,17 @@ function Titlebar({ page }: { page: PageId }) {
     if (isTauri) {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       await getCurrentWindow().toggleMaximize();
+    }
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    if (isTauri) {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const w = getCurrentWindow();
+      const next = !(await w.isFullscreen());
+      await w.setFullscreen(next);
+      setFullscreen(next);
+      document.body.classList.toggle("is-fullscreen", next);
     }
   }, []);
 
@@ -47,15 +59,44 @@ function Titlebar({ page }: { page: PageId }) {
     let dead = false;
     import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
       const w = getCurrentWindow();
-      const un = await w.onResized(async () => {
+      setFullscreen(await w.isFullscreen());
+      const un1 = await w.onResized(async () => {
         if (!dead) setMaximized(await w.isMaximized());
       });
-      if (dead) un();
+      // F11 → borderless fullscreen, Esc → back (standard desktop UX)
+      const onKey = async (e: KeyboardEvent) => {
+        if (e.key === "F11") {
+          e.preventDefault();
+          const next = !(await w.isFullscreen());
+          await w.setFullscreen(next);
+          setFullscreen(next);
+          document.body.classList.toggle("is-fullscreen", next);
+        } else if (e.key === "Escape" && (await w.isFullscreen())) {
+          await w.setFullscreen(false);
+          setFullscreen(false);
+          document.body.classList.remove("is-fullscreen");
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      if (dead) {
+        un1();
+        window.removeEventListener("keydown", onKey);
+      }
+      return () => {
+        window.removeEventListener("keydown", onKey);
+      };
     });
     return () => {
       dead = true;
     };
   }, []);
+
+  const copyIp = useCallback(() => {
+    if (status.publicIp) {
+      void navigator.clipboard?.writeText(status.publicIp);
+      toast("ok", `IP copied — ${status.publicIp}`);
+    }
+  }, [toast, status.publicIp]);
 
   const titles: Record<PageId, string> = {
     connect: "Connect",
@@ -68,18 +109,60 @@ function Titlebar({ page }: { page: PageId }) {
 
   return (
     <div className="titlebar" data-tauri-drag-region>
-      <div className="titlebar-drag" data-tauri-drag-region>
+      <div
+        className="titlebar-drag"
+        data-tauri-drag-region
+        onDoubleClick={toggleMax}
+        title="Double-click to maximize · F11 for fullscreen"
+      >
         <img src="/brand/favicon.png" width={16} height={16} alt="" data-tauri-drag-region />
         <span className="titlebar-title" data-tauri-drag-region>
           PandaNet — {titles[page]}
         </span>
+        {status.status === "connected" && status.publicIp && (
+          <button
+            className="titlebar-ip"
+            onClick={copyIp}
+            title="Copy public IP"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              fontSize: 10.5,
+              fontFamily: "var(--mono)",
+              color: "var(--faint)",
+              padding: "3px 8px",
+              borderRadius: 7,
+              border: "1px solid var(--stroke)",
+              background: "rgba(255,255,255,0.03)",
+              cursor: "pointer",
+            }}
+          >
+            <Copy size={10} />
+            {status.publicIp}
+          </button>
+        )}
       </div>
       <div className="titlebar-controls">
         <button className="titlebar-btn" onClick={minimize} aria-label="Minimize">
           <Minus />
         </button>
-        <button className="titlebar-btn" onClick={toggleMax} aria-label="Maximize">
-          {maximized ? <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3" /></svg> : <Square />}
+        <button className="titlebar-btn" onClick={toggleMax} aria-label="Maximize / Restore">
+          {maximized ? (
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3" />
+            </svg>
+          ) : (
+            <Square />
+          )}
+        </button>
+        <button
+          className={`titlebar-btn ${fullscreen ? "fullscreen-on" : ""}`}
+          onClick={toggleFullscreen}
+          aria-label="Fullscreen (F11)"
+          title="Fullscreen (F11)"
+        >
+          <Maximize2 />
         </button>
         <button className="titlebar-btn close" onClick={close} aria-label="Close">
           <X />

@@ -434,19 +434,11 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
         "Xray core is not installed. Open Settings and press Download core.".to_string()
     })?;
 
-    // write xray config
+    // write xray config + spawn. All blocking work (cert probe for
+    // skip-verify / auto-pin, config build, process spawn) happens on a
+    // blocking thread, off the async runtime.
     let dir = data_dir(&app);
     let conf_path = dir.join("xray.json");
-    let conf = build_config(
-        &ProxyTarget::Server(cfg.clone()),
-        ports_of(&settings),
-        opts_of(&settings),
-    );
-    let conf_bytes =
-        serde_json::to_vec_pretty(&conf).map_err(|e| format!("config serialize: {}", e))?;
-    std::fs::write(&conf_path, conf_bytes).map_err(|e| format!("write config: {}", e))?;
-
-    // spawn
     let log_dir = dir.join("logs");
     let _ = std::fs::create_dir_all(&log_dir);
     let log_file = log_dir.join("xray.log");
@@ -454,7 +446,24 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
         let xp = xray_path.clone();
         let cp = conf_path.clone();
         let lf = log_file.clone();
-        move || spawn_xray(&xp, &cp, &lf)
+        let target = ProxyTarget::Server(cfg.clone());
+        let mut opts = opts_of(&settings);
+        let ports = ports_of(&settings);
+        move || -> Result<XrayHandle, String> {
+            // NetMod parity: strict TLS when the certificate verifies;
+            // otherwise auto-pin the REAL server certificate (Xray v26
+            // removed allowInsecure — pinning is the only skip-verify).
+            // Self-signed / SNI-spoofed "free net" servers connect
+            // exactly like they do in NetMod.
+            if let ProxyTarget::Server(sc) = &target {
+                pandanet_core::certpin::prepare_tls_mode(sc, &mut opts);
+            }
+            let conf = build_config(&target, ports, opts);
+            let conf_bytes =
+                serde_json::to_vec_pretty(&conf).map_err(|e| format!("config serialize: {}", e))?;
+            std::fs::write(&cp, conf_bytes).map_err(|e| format!("write config: {}", e))?;
+            spawn_xray(&xp, &cp, &lf).map_err(|e| format!("{}", e))
+        }
     })
     .await
     .map_err(|e| e.to_string())?

@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
+import { X } from "lucide-react";
 
 export default function Modal({
   title,
@@ -11,6 +12,15 @@ export default function Modal({
   onClose: () => void;
   children: ReactNode;
 }) {
+  // ESC closes — standard desktop UX
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   return (
     <div
       className="modal-overlay"
@@ -18,14 +28,14 @@ export default function Modal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal glass">
+      <div className="modal glass" role="dialog" aria-modal="true" aria-label={title}>
         <div className="modal-head">
           <div>
             <div className="modal-title">{title}</div>
             {sub && <div className="modal-sub">{sub}</div>}
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close">
-            ✕
+          <button className="icon-btn" onClick={onClose} aria-label="Close (Esc)" title="Close (Esc)">
+            <X />
           </button>
         </div>
         {children}

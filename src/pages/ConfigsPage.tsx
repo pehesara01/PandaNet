@@ -117,10 +117,11 @@ export default function ConfigsPage() {
         </div>
       ) : (
         <div className={`servers-grid ${connected ? "locked" : ""}`}>
-          {sorted.map((c) => (
+          {sorted.map((c, i) => (
             <div
               key={c.id}
               className={`server-card glass ${c.id === selectedId ? "selected" : ""}`}
+              style={{ animationDelay: `${Math.min(i, 8) * 45}ms` }}
               onClick={() => !connected && void selectConfig(c.id)}
               title={connected ? "Disconnect before switching configs" : "Select this config"}
             >

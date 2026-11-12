@@ -327,7 +327,8 @@ export default function SettingsPage() {
           <div className="setting-info">
             <div className="setting-name">DNS leak protection</div>
             <div className="setting-desc">
-              Resolves domains through the encrypted tunnel (1.1.1.1 via proxy) instead of your ISP's DNS, so lookups can't be seen or blocked.
+              Domain names travel encrypted through the tunnel and are resolved on the server side — your ISP's DNS never sees which
+              sites you visit and can't block lookups.
             </div>
           </div>
           <div className="setting-control">
@@ -341,7 +342,8 @@ export default function SettingsPage() {
               Skip certificate verification
             </div>
             <div className="setting-desc">
-              Only enable if your server uses a self-signed certificate. Reduces security — turn off otherwise.
+              For servers with self-signed certificates. v1.3: PandaNet also auto-detects self-signed servers on every connect and pins
+              them for you — this switch is only needed when the auto-detect can't reach the server.
             </div>
           </div>
           <div className="setting-control">

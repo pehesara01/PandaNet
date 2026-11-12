@@ -45,6 +45,14 @@ const FAQ = [
     a: "Anything the official Xray-core supports on the client side: VLESS (incl. XTLS-Vision and REALITY), Trojan, VMess and Shadowsocks — over TCP, WebSocket and gRPC transports with optional TLS.",
   },
   {
+    q: "My config works in NetMod / V2Box but failed here before v1.3",
+    a: "Fixed in v1.3 — modern Xray cores removed the old \"allow insecure\" option, so self-signed or SNI-fronted servers (the classic free-net setup) failed strict verification. PandaNet now probes your server on connect: valid certificates stay strictly verified, and self-signed ones are automatically pinned so they connect exactly like NetMod.",
+  },
+  {
+    q: "How do I use the whole screen?",
+    a: "PandaNet opens maximized. Press F11 for true borderless fullscreen (Esc to leave), double-click the title bar to maximize/restore, or use the fullscreen button next to the close button.",
+  },
+  {
     q: "The connection failed. What should I check?",
     a: "First check that your config link is still valid with your provider. Then open Settings → Open logs to see the Xray core log. Common causes: expired UUID/password, server under maintenance, or antivirus blocking the core executable.",
   },
