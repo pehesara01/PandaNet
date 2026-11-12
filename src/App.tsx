@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, XCircle, Info, X, Minus, Square, Maximize2, Copy } from "lucide-react";
+import { CheckCircle2, XCircle, Info, X, Minus, Square, Copy } from "lucide-react";
 import Sidebar from "./components/Sidebar";
 import ConnectPage from "./pages/ConnectPage";
 import ConfigsPage from "./pages/ConfigsPage";
@@ -16,7 +16,6 @@ const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
 function Titlebar({ page }: { page: PageId }) {
   const { settings, toast, status } = useApp();
   const [maximized, setMaximized] = useState(false);
-  const [fullscreen, setFullscreen] = useState(false);
 
   const minimize = useCallback(async () => {
     if (isTauri) {
@@ -29,17 +28,6 @@ function Titlebar({ page }: { page: PageId }) {
     if (isTauri) {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       await getCurrentWindow().toggleMaximize();
-    }
-  }, []);
-
-  const toggleFullscreen = useCallback(async () => {
-    if (isTauri) {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      const w = getCurrentWindow();
-      const next = !(await w.isFullscreen());
-      await w.setFullscreen(next);
-      setFullscreen(next);
-      document.body.classList.toggle("is-fullscreen", next);
     }
   }, []);
 
@@ -59,31 +47,24 @@ function Titlebar({ page }: { page: PageId }) {
     let dead = false;
     import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
       const w = getCurrentWindow();
-      setFullscreen(await w.isFullscreen());
       const un1 = await w.onResized(async () => {
         if (!dead) setMaximized(await w.isMaximized());
       });
-      // F11 → borderless fullscreen, Esc → back (standard desktop UX)
-      const onKey = async (e: KeyboardEvent) => {
+      // Fullscreen is DISABLED by design: swallow F11 so the webview
+      // never enters fullscreen mode (windowed app only).
+      const onKey = (e: KeyboardEvent) => {
         if (e.key === "F11") {
           e.preventDefault();
-          const next = !(await w.isFullscreen());
-          await w.setFullscreen(next);
-          setFullscreen(next);
-          document.body.classList.toggle("is-fullscreen", next);
-        } else if (e.key === "Escape" && (await w.isFullscreen())) {
-          await w.setFullscreen(false);
-          setFullscreen(false);
-          document.body.classList.remove("is-fullscreen");
+          e.stopPropagation();
         }
       };
-      window.addEventListener("keydown", onKey);
+      window.addEventListener("keydown", onKey, true);
       if (dead) {
         un1();
-        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("keydown", onKey, true);
       }
       return () => {
-        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("keydown", onKey, true);
       };
     });
     return () => {
@@ -113,7 +94,7 @@ function Titlebar({ page }: { page: PageId }) {
         className="titlebar-drag"
         data-tauri-drag-region
         onDoubleClick={toggleMax}
-        title="Double-click to maximize · F11 for fullscreen"
+        title="Double-click to maximize / restore"
       >
         <img src="/brand/favicon.png" width={16} height={16} alt="" data-tauri-drag-region />
         <span className="titlebar-title" data-tauri-drag-region>
@@ -155,14 +136,6 @@ function Titlebar({ page }: { page: PageId }) {
           ) : (
             <Square />
           )}
-        </button>
-        <button
-          className={`titlebar-btn ${fullscreen ? "fullscreen-on" : ""}`}
-          onClick={toggleFullscreen}
-          aria-label="Fullscreen (F11)"
-          title="Fullscreen (F11)"
-        >
-          <Maximize2 />
         </button>
         <button className="titlebar-btn close" onClick={close} aria-label="Close">
           <X />

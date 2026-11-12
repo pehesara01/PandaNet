@@ -521,6 +521,82 @@ fn valid_public_cert_stays_strict() {
     );
 }
 
+// ---------------------------------------------------------------------
+// v1.3.1: THE REAL USER SERVER test — the exact link the user pastes
+// (from their NetMod setup): VLESS over TCP+TLS at 104.64.213.182:443
+// (= vpn.pandanet.site) with a spoofed SNI (www.microsoft.com) while the
+// server serves a Let's Encrypt cert for vpn.pandanet.site. Strict
+// verification must fail -> auto-pin must kick in -> the REAL tunnel
+// must carry REAL traffic through the REAL public server.
+// Opt-in (hits the user's production server): PANDANET_REAL_E2E=1
+// ---------------------------------------------------------------------
+
+#[test]
+fn real_user_server_e2e() {
+    if std::env::var("PANDANET_REAL_E2E").ok().as_deref() != Some("1") {
+        eprintln!("SKIP: set PANDANET_REAL_E2E=1 to hit the real server");
+        return;
+    }
+    let Some(xray) = find_xray() else {
+        eprintln!("SKIP: no xray binary found (set PANDANET_XRAY_BIN)");
+        return;
+    };
+    if !have_internet() {
+        eprintln!("SKIP: no direct internet access");
+        return;
+    }
+
+    // 1. the user's exact link, including the non-standard `sip` param
+    //    (ignored) — must parse cleanly.
+    let link = "vless://083ebc2a-0f2d-4fc1-8ce9-9e26a3a7b70b@104.64.213.182:443/?encryption=none&flow=none&security=tls&sni=www.microsoft.com&sip=h2&type=tcp&headerType=none#Panda-Main%20(Zoom)-Me";
+    let cfg = parse_link(link).expect("user's exact link must parse");
+    assert_eq!(cfg.host, "104.64.213.182");
+    assert_eq!(cfg.port, 443);
+    assert_eq!(cfg.security, "tls");
+    assert_eq!(cfg.sni.as_deref(), Some("www.microsoft.com"));
+    assert_eq!(cfg.network, "tcp");
+    assert_eq!(cfg.name, "Panda-Main (Zoom)-Me");
+
+    // 2. the same link split across two lines (how it arrived in the
+    //    user's paste) must still import.
+    let split = "vless://083ebc2a-0f2d-4fc1-8ce9-9e26a3a7b70b@104.64.213.182:443/?encryption=none&flow=none&security=tls&sni=www.microsoft.com&s\nip=h2&type=tcp&headerType=none#Panda-Main%20(Zoom)-Me";
+    let joined = pandanet_core::link::parse_links(split);
+    assert_eq!(joined.len(), 1, "split link must still import as ONE config");
+    assert_eq!(joined[0].name, "Panda-Main (Zoom)-Me");
+
+    // 3. auto-pin: cert is CN=vpn.pandanet.site but serverName is
+    //    www.microsoft.com -> strict fails -> pin the real cert.
+    let mut opts = BuildOpts::default();
+    certpin::prepare_tls_mode(&cfg, &mut opts);
+    assert!(
+        opts.pinned_cert_sha256.is_some(),
+        "SNI-mismatched cert must be auto-pinned"
+    );
+
+    // 4. full tunnel through the REAL server with the REAL xray core.
+    let ports = CorePorts { socks: 20838, http: 0, api: 0 };
+    let conf = build_config(&ProxyTarget::Server(cfg), ports, BuildOpts { with_stats: false, ..opts });
+    let dir = temp_dir("realuser-client");
+    let conf_path = dir.join("client.json");
+    std::fs::write(&conf_path, serde_json::to_vec(&conf).unwrap()).unwrap();
+    let client = spawn_xray(&xray, &conf_path, &dir.join("client.log")).expect("spawn real-server client");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(client.is_alive(), "client core died — see client.log");
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ms = rt
+        .block_on(async { latency::url_test("https://www.gstatic.com/generate_204", ports.socks, Duration::from_secs(20)).await })
+        .unwrap_or_else(|e| {
+            panic!(
+                "REAL USER SERVER E2E FAILED (the user's exact scenario): {e}\n--- client log ---\n{}",
+                std::fs::read_to_string(dir.join("client.log")).unwrap_or_default()
+            )
+        });
+    println!("real user server tunnel latency: {}ms", ms);
+    client.kill();
+    println!("REAL USER SERVER E2E PASSED");
+}
+
 #[test]
 fn urltest_module_e2e() {
     let Some(xray) = find_xray() else {

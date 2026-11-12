@@ -395,12 +395,38 @@ pub fn parse_link(link: &str) -> Option<ServerConfig> {
 }
 
 /// Parse a blob of text: every line that looks like a share link.
+///
+/// Links copied from chat apps / notes are often hard-wrapped mid-param
+/// (one link split over two lines). A continuation line — no share-link
+/// scheme, no whitespace, no "://" — is joined back onto the previous
+/// link line so the wrapped link imports intact (name and all).
 pub fn parse_links(text: &str) -> Vec<ServerConfig> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| l.contains("://"))
-        .filter_map(parse_link)
-        .collect()
+    const SCHEMES: [&str; 4] = ["vless://", "trojan://", "vmess://", "ss://"];
+
+    // strip zero-width chars / BOM that survive some copy-paste paths
+    let text: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
+        .collect();
+
+    let mut links: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_lowercase();
+        if SCHEMES.iter().any(|s| lower.starts_with(s)) {
+            links.push(line.to_string());
+        } else if let Some(last) = links.last_mut() {
+            // continuation of a hard-wrapped link: a URL fragment never
+            // contains spaces and never a second scheme
+            if !line.contains(' ') && !line.contains("://") {
+                last.push_str(line);
+            }
+        }
+    }
+    links.iter().filter_map(|l| parse_link(l)).collect()
 }
 
 /// Two configs are duplicates if they point at the same endpoint with the

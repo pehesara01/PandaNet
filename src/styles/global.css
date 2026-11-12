@@ -1882,16 +1882,12 @@ html {
   animation: badge-pop 0.34s cubic-bezier(0.2, 0.8, 0.3, 1.3) backwards;
 }
 
-/* ---------- titlebar: gradient app name + fullscreen hint ---------- */
+/* ---------- titlebar: gradient app name ---------- */
 .titlebar-title {
   background: linear-gradient(92deg, #c9d7f2, #8fb3f7);
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;
-}
-.titlebar-btn.fullscreen-on {
-  color: var(--accent-light);
-  background: rgba(59, 130, 246, 0.14);
 }
 
 /* ---------- page transition: layered fade + rise + polish ---------- */
@@ -2151,11 +2147,6 @@ html {
 /* ---------- animated number: subtle glow while counting ---------- */
 .stat-value.animating {
   text-shadow: 0 0 18px rgba(96, 165, 250, 0.35);
-}
-
-/* ---------- fullscreen mode: hide rounded frame feel ---------- */
-body.is-fullscreen .titlebar {
-  background: rgba(4, 7, 15, 0.6);
 }
 
 /* ---------- reduced motion: kill all ambient animation ---------- */

@@ -1309,6 +1309,14 @@ pub fn run() {
                 }
                 // if not minimizing: let it close; the Exit event cleans up
             }
+            // Fullscreen is DISABLED by design (v1.3.1): whatever puts
+            // the window into fullscreen (API calls, edge cases), the
+            // window is forced back to windowed mode immediately.
+            if matches!(event, WindowEvent::Resized { .. }) {
+                if window.is_fullscreen().unwrap_or(false) {
+                    let _ = window.set_fullscreen(false);
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_state,

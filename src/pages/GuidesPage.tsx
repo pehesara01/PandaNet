@@ -50,7 +50,7 @@ const FAQ = [
   },
   {
     q: "How do I use the whole screen?",
-    a: "PandaNet opens maximized. Press F11 for true borderless fullscreen (Esc to leave), double-click the title bar to maximize/restore, or use the fullscreen button next to the close button.",
+    a: "PandaNet opens maximized. Double-click the title bar (or use the maximize button) to switch between maximized and windowed — fullscreen mode is disabled to keep the app frame consistent.",
   },
   {
     q: "The connection failed. What should I check?",

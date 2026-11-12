@@ -20,7 +20,7 @@ React + TypeScript frontend · Tauri 2 (Rust) backend · XTLS/Xray-core engine
 | 🌐 **System proxy** | Auto-sets Windows proxy on connect, restores your previous settings on disconnect |
 | 📈 **Usage tracking** | All-time + per-config traffic counters (stored locally only) |
 | 🚀 **Latency test** | Real URL-test through each tunnel, "test all" button, smart sorting |
-| 🖥️ **Fullscreen UI (v1.3)** | Opens maximized · F11 borderless fullscreen · double-click titlebar · copy public IP |
+| 🖥️ **Windowed UI** | Opens maximized · double-click titlebar to maximize/restore · copy public IP (fullscreen disabled by design) |
 | 📍 **Tray friendly** | Minimizes to tray, connect/disconnect from the tray menu, single-instance |
 | 🎨 **Premium UI** | Dark glassmorphism, drifting aurora, spring micro-interactions, staggered entrances, smooth spline charts |
 
@@ -111,10 +111,14 @@ cargo test -p pandanet-core
 
 ## 📜 Changelog
 
+- **1.3.1** — **The "it just connects" release.** Wrapped-link import (links hard-wrapped over
+  multiple lines by chat apps now join and import intact), fullscreen fully disabled (button
+  removed, F11 blocked, window forced back to windowed), 46 tests total including a real-server
+  end-to-end tunnel test.
 - **1.3.0** — **The NetMod-parity release.** Auto certificate pinning (self-signed / SNI-fronted
   servers connect like NetMod on modern Xray cores that removed `allowInsecure`), AsIs routing
   (no more tunneled-DNS deadlocks on TCP-only servers), fullscreen experience (opens maximized,
-  F11, Esc, double-click titlebar, IP copy), full UI/UX motion overhaul (drifting aurora, staggered
+  double-click titlebar, IP copy), full UI/UX motion overhaul (drifting aurora, staggered
   entrances, spring micro-interactions, smooth spline charts, animated stat counters), ESC/modal
   polish, 45 tests total.
 - **1.2.1** — Self-healing stale system proxy at launch, Windows Job Object core cleanup,
