@@ -1,0 +1,29 @@
+[package]
+name = "pandanet"
+version = "1.2.0"
+description = "PandaNet — Premium VPN client powered by Xray-core"
+authors = ["PandaNet"]
+edition = "2021"
+
+[workspace]
+members = ["crates/pandanet-core"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
+pandanet-core = { path = "crates/pandanet-core" }
+
+[features]
+# this feature is used for production builds or when `devPath` points to the filesystem
+# DO NOT REMOVE!!
+custom-protocol = ["tauri/custom-protocol"]

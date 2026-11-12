@@ -1,0 +1,20 @@
+PandaNet — Software License
+Copyright (c) PandaNet (pandanet.site). All rights reserved.
+
+1. Grant. This software is provided for personal or commercial use free of
+   charge. You may install and use it on any number of devices you control.
+
+2. Restrictions. You may not reverse-engineer, decompile or redistribute the
+   application or its bundled components (including the Xray-core engine and
+   geodata files) as part of another product without written permission.
+
+3. Third-party components. Xray-core is Copyright (c) The XTLS Project and is
+   licensed under the terms published at github.com/XTLS/Xray-core. GeoIP and
+   GeoSite data are provided by their respective upstream projects.
+
+4. No warranty. The software is provided "as is", without warranty of any
+   kind. In no event shall the authors be liable for any damages arising from
+   the use of this software.
+
+5. Acceptable use. You are responsible for complying with the laws of your
+   jurisdiction while using this software.

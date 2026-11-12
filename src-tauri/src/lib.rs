@@ -1,0 +1,1302 @@
+//! PandaNet — Tauri application layer.
+//!
+//! Thin adapter between the React UI and `pandanet-core`.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+
+use pandanet_core::link::{parse_links, ServerConfig};
+use pandanet_core::process::{find_xray, spawn_xray, xray_version, XrayHandle};
+use pandanet_core::stats::StatsPoller;
+use pandanet_core::store::{Settings, Subscription, UsageEntry};
+use pandanet_core::sub;
+use pandanet_core::sysproxy::{self, ProxyBackup};
+use pandanet_core::urltest;
+use pandanet_core::{dl, ipinfo, latency};
+use pandanet_core::{AppStore, ProxyTarget};
+use pandanet_core::xrayconf::{build_config, BuildOpts, CorePorts, FragmentOpts, RoutingMode};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_AUTO_RECONNECTS: u32 = 5;
+
+static TRAY_IDLE: &[u8] = include_bytes!("../icons/tray-idle.png");
+static TRAY_ACTIVE: &[u8] = include_bytes!("../icons/tray-active.png");
+
+// ---------------------------------------------------------------------
+// Shared types (serde camelCase to match the TS types 1:1)
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusInfo {
+    pub status: &'static str,
+    pub config_id: Option<String>,
+    pub config_name: Option<String>,
+    pub ping_ms: Option<u64>,
+    pub public_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsInfo {
+    pub down_bps: f64,
+    pub up_bps: f64,
+    pub total_down: u64,
+    pub total_up: u64,
+    pub uptime_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreInfo {
+    pub installed: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateSnapshot {
+    pub status: &'static str,
+    pub active_config_id: Option<String>,
+    pub uptime_ms: u64,
+    pub core: CoreInfo,
+    pub settings: Settings,
+    pub app_version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreProgress {
+    pub stage: &'static str,
+    pub received: u64,
+    pub total: u64,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDto {
+    pub total_down: u64,
+    pub total_up: u64,
+    pub per_config: BTreeMap<String, UsageEntry>,
+}
+
+// ---------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------
+
+pub struct TunnelState {
+    pub handle: Option<Arc<XrayHandle>>,
+    pub poller_stop: Arc<AtomicBool>,
+    pub connected_at: Option<u64>,
+    pub session_down: u64,
+    pub session_up: u64,
+    pub persisted_down: u64,
+    pub persisted_up: u64,
+    pub active_config: Option<ServerConfig>,
+    pub ping_ms: Option<u64>,
+    pub public_ip: Option<String>,
+    pub proxy_backup: Option<ProxyBackup>,
+    pub xray_path: Option<PathBuf>,
+    /// Budget for automatic reconnect attempts (reset on every manual connect).
+    pub reconnect_budget: Arc<AtomicU32>,
+}
+
+impl Default for TunnelState {
+    fn default() -> Self {
+        Self {
+            handle: None,
+            poller_stop: Arc::new(AtomicBool::new(false)),
+            connected_at: None,
+            session_down: 0,
+            session_up: 0,
+            persisted_down: 0,
+            persisted_up: 0,
+            active_config: None,
+            ping_ms: None,
+            public_ip: None,
+            proxy_backup: None,
+            xray_path: None,
+            reconnect_budget: Arc::new(AtomicU32::new(0)),
+        }
+    }
+}
+
+pub struct AppState {
+    pub store: StdMutex<AppStore>,
+    pub store_path: PathBuf,
+    pub tunnel: tokio::sync::Mutex<TunnelState>,
+    pub core_cache: StdMutex<Option<(PathBuf, Option<String>)>>,
+}
+
+impl AppState {
+    pub fn new(store_path: PathBuf) -> Self {
+        let store = AppStore::load(&store_path);
+        Self {
+            store: StdMutex::new(store),
+            store_path,
+            tunnel: tokio::sync::Mutex::new(TunnelState::default()),
+            core_cache: StdMutex::new(None),
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------
+
+fn data_dir(app: &AppHandle) -> PathBuf {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+}
+
+fn resolve_xray(app: &AppHandle) -> Option<PathBuf> {
+    let explicit = std::env::var_os("PANDANET_XRAY_BIN").map(PathBuf::from);
+    let dd = data_dir(app);
+    find_xray(
+        explicit.as_deref(),
+        exe_dir().as_deref(),
+        Some(dd.join("core").as_path()),
+    )
+}
+
+fn opts_of(s: &Settings) -> BuildOpts {
+    BuildOpts {
+        sniffing: s.sniffing,
+        bypass_lan: s.bypass_lan,
+        allow_lan: s.allow_lan,
+        routing_mode: RoutingMode::parse(&s.routing_mode),
+        block_ads: s.block_ads,
+        mux: s.mux_enabled,
+        mux_concurrency: s.mux_concurrency,
+        tcp_fast_open: s.tcp_fast_open,
+        allow_insecure: s.allow_insecure,
+        pinned_cert_sha256: None,
+        fragment: s.fragment_enabled.then(|| FragmentOpts {
+            packets: s.fragment_packets.clone(),
+            length: s.fragment_length.clone(),
+            interval: s.fragment_interval.clone(),
+        }),
+        protect_dns: s.protect_dns,
+        with_stats: true,
+    }
+}
+
+fn ports_of(s: &Settings) -> CorePorts {
+    CorePorts {
+        socks: s.socks_port,
+        http: s.http_port,
+        api: s.api_port,
+    }
+}
+
+/// Desktop notification (respects the settings toggle, never fails the caller).
+fn notify(app: &AppHandle, body: &str) {
+    if !settings_of(app).notifications {
+        return;
+    }
+    let _ = app
+        .notification()
+        .builder()
+        .title("PandaNet")
+        .body(body)
+        .show();
+}
+
+async fn core_info(app: &AppHandle) -> CoreInfo {
+    let state = app.state::<AppState>();
+    let path = resolve_xray(app);
+    let platform = dl::CorePlatform::current().label().to_string();
+    let Some(p) = path else {
+        return CoreInfo {
+            installed: false,
+            path: None,
+            version: None,
+            platform,
+        };
+    };
+    // cached version per path
+    {
+        let cache = state.core_cache.lock().unwrap();
+        if let Some((cp, cv)) = cache.as_ref() {
+            if *cp == p {
+                return CoreInfo {
+                    installed: true,
+                    path: Some(p.display().to_string()),
+                    version: cv.clone(),
+                    platform,
+                };
+            }
+        }
+    }
+    let p2 = p.clone();
+    let ver = tauri::async_runtime::spawn_blocking(move || xray_version(&p2))
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    *state.core_cache.lock().unwrap() = Some((p.clone(), ver.clone()));
+    CoreInfo {
+        installed: true,
+        path: Some(p.display().to_string()),
+        version: ver,
+        platform,
+    }
+}
+
+/// Build the current StatusInfo. Async: takes the tunnel lock properly.
+async fn current_status(app: &AppHandle) -> StatusInfo {
+    let state = app.state::<AppState>();
+    // scope the store guard: it must never live across an .await
+    let (selected, selected_name) = {
+        let store = state.store.lock().unwrap();
+        (
+            store.selected.clone(),
+            store
+                .configs
+                .iter()
+                .find(|c| Some(&c.id) == store.selected.as_ref())
+                .map(|c| c.name.clone()),
+        )
+    };
+    let t = state.tunnel.lock().await;
+    let connected = t.connected_at.is_some();
+    let active_id = t
+        .active_config
+        .as_ref()
+        .map(|c| c.id.clone())
+        .or(selected);
+    let active_name = t
+        .active_config
+        .as_ref()
+        .map(|c| c.name.clone())
+        .or(selected_name);
+    StatusInfo {
+        status: if connected { "connected" } else { "disconnected" },
+        config_id: active_id,
+        config_name: active_name,
+        ping_ms: t.ping_ms,
+        public_ip: t.public_ip.clone(),
+    }
+}
+
+async fn emit_status(app: &AppHandle, status: &'static str) {
+    let mut info = current_status(app).await;
+    info.status = status;
+    let _ = app.emit("pn://status", &info);
+    // swap tray icon with connection state
+    if let Some(tray) = app.tray_by_id("main") {
+        let bytes: &[u8] = if status == "connected" || status == "connecting" || status == "reconnecting" {
+            TRAY_ACTIVE
+        } else {
+            TRAY_IDLE
+        };
+        if let Ok(img) = tauri::image::Image::from_bytes(bytes) {
+            let _ = tray.set_icon(Some(img));
+        }
+    }
+}
+
+fn emit(app: &AppHandle, event: &str, payload: impl Serialize + Clone) {
+    let _ = app.emit(event, payload);
+}
+
+fn settings_of(app: &AppHandle) -> Settings {
+    app.state::<AppState>().store.lock().unwrap().settings.clone()
+}
+
+/// Tear down the tunnel: kill xray, restore system proxy, persist usage.
+async fn disconnect_flow(app: AppHandle, set_status: bool) {
+    let state = app.state::<AppState>();
+    {
+        let mut t = state.tunnel.lock().await;
+        t.poller_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = t.handle.take() {
+            h.kill();
+        }
+        t.connected_at = None;
+    }
+
+    // restore proxy + record usage outside the tunnel lock
+    let (backup, active, sd, su, pd, pu) = {
+        let mut t = state.tunnel.lock().await;
+        (
+            t.proxy_backup.take(),
+            t.active_config.take(),
+            std::mem::take(&mut t.session_down),
+            std::mem::take(&mut t.session_up),
+            std::mem::take(&mut t.persisted_down),
+            std::mem::take(&mut t.persisted_up),
+        )
+    };
+    if let Some(b) = backup {
+        let _ = sysproxy::restore(&b);
+    }
+    // only record the part that was not persisted yet by the poller
+    let dd = sd.saturating_sub(pd);
+    let du = su.saturating_sub(pu);
+    if dd + du > 0 {
+        let mut store = state.store.lock().unwrap();
+        store.record_usage(active.as_ref().map(|c| c.id.as_str()), dd, du);
+        let _ = store.save(&state.store_path);
+    }
+    if set_status {
+        emit_status(&app, "disconnected").await;
+    }
+}
+
+// ---------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------
+
+#[tauri::command]
+async fn get_state(app: AppHandle) -> Result<StateSnapshot, String> {
+    let state = app.state::<AppState>();
+    let (status, active, uptime) = {
+        let t = state.tunnel.lock().await;
+        let connected = t.connected_at.is_some();
+        (
+            if connected { "connected" } else { "disconnected" },
+            t.active_config.as_ref().map(|c| c.id.clone()),
+            t.connected_at
+                .map(|c| now_ms().saturating_sub(c))
+                .unwrap_or(0),
+        )
+    };
+    let settings = state.store.lock().unwrap().settings.clone();
+    drop(state);
+    Ok(StateSnapshot {
+        status,
+        active_config_id: active,
+        uptime_ms: uptime,
+        core: core_info(&app).await,
+        settings,
+        app_version: APP_VERSION.to_string(),
+    })
+}
+
+async fn connect_impl(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+
+    // already connected?
+    {
+        let t = state.tunnel.lock().await;
+        if t.connected_at.is_some() {
+            return Ok(());
+        }
+    }
+
+    emit_status(&app, "connecting").await;
+
+    // selected config
+    let (cfg, settings) = {
+        let store = state.store.lock().unwrap();
+        let sel = store.selected.clone();
+        let cfg = store
+            .configs
+            .iter()
+            .find(|c| Some(&c.id) == sel.as_ref())
+            .cloned();
+        (cfg, store.settings.clone())
+    };
+    let cfg =
+        cfg.ok_or_else(|| "No config selected — add one in Configs first".to_string())?;
+
+    // resolve xray binary
+    let xray_path = resolve_xray(&app).ok_or_else(|| {
+        "Xray core is not installed. Open Settings and press Download core.".to_string()
+    })?;
+
+    // write xray config
+    let dir = data_dir(&app);
+    let conf_path = dir.join("xray.json");
+    let conf = build_config(
+        &ProxyTarget::Server(cfg.clone()),
+        ports_of(&settings),
+        opts_of(&settings),
+    );
+    let conf_bytes =
+        serde_json::to_vec_pretty(&conf).map_err(|e| format!("config serialize: {}", e))?;
+    std::fs::write(&conf_path, conf_bytes).map_err(|e| format!("write config: {}", e))?;
+
+    // spawn
+    let log_dir = dir.join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_file = log_dir.join("xray.log");
+    let handle = tauri::async_runtime::spawn_blocking({
+        let xp = xray_path.clone();
+        let cp = conf_path.clone();
+        let lf = log_file.clone();
+        move || spawn_xray(&xp, &cp, &lf)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("failed to start Xray core: {}", e))?;
+
+    // give xray a moment; if it dies immediately surface the log
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    if !handle.is_alive() {
+        let tail = pandanet_core::process::log_tail(&log_file, 6);
+        let mut t = state.tunnel.lock().await;
+        t.handle = Some(Arc::new(handle));
+        t.connected_at = None;
+        drop(t);
+        disconnect_flow(app.clone(), false).await;
+        let msg = format!("Xray core exited during startup. {}", tail);
+        notify(&app, &format!("Connection failed — core exited. Check Settings → Logs."));
+        return Err(msg);
+    }
+
+    // -----------------------------------------------------------------
+    // REAL verification: the tunnel must actually pass traffic before we
+    // tell the user it is connected. This is a real HTTP round trip
+    // through the local SOCKS inbound (same metric NetMod/V2Box show).
+    // -----------------------------------------------------------------
+    let test_url = settings.test_url.clone();
+    let socks_port = settings.socks_port;
+    let verify = latency::url_test(&test_url, socks_port, Duration::from_secs(10)).await;
+    let ping_ms = match verify {
+        Ok(ms) => ms,
+        Err(e) => {
+            let tail = pandanet_core::process::log_tail(&log_file, 6);
+            let mut t = state.tunnel.lock().await;
+            t.handle = Some(Arc::new(handle));
+            t.connected_at = None;
+            drop(t);
+            disconnect_flow(app.clone(), false).await;
+            let msg = format!(
+                "Tunnel verification failed — the core is running but traffic did not pass through the tunnel. {} {}",
+                e, tail
+            );
+            notify(&app, "Connection failed — tunnel verification did not pass.");
+            return Err(msg);
+        }
+    };
+
+    // system proxy (only after the tunnel is verified)
+    let mut backup = None;
+    if settings.set_system_proxy {
+        backup = sysproxy::backup().ok();
+        let _ = sysproxy::set("127.0.0.1", settings.http_port);
+    }
+
+    let stop = {
+        let mut t = state.tunnel.lock().await;
+        t.handle = Some(Arc::new(handle));
+        t.connected_at = Some(now_ms());
+        t.session_down = 0;
+        t.session_up = 0;
+        t.persisted_down = 0;
+        t.persisted_up = 0;
+        t.active_config = Some(cfg.clone());
+        t.ping_ms = Some(ping_ms);
+        t.public_ip = None;
+        t.proxy_backup = backup;
+        t.xray_path = Some(xray_path.clone());
+        t.poller_stop = Arc::new(AtomicBool::new(false));
+        t.reconnect_budget = Arc::new(AtomicU32::new(MAX_AUTO_RECONNECTS));
+        t.poller_stop.clone()
+    };
+
+    emit_status(&app, "connected").await;
+    notify(
+        &app,
+        &format!("Connected to {} · {} ms (real URL test)", cfg.name, ping_ms),
+    );
+
+    // stats poller + watchdog task (standalone fn: keeps the async
+    // recursion poller -> connect_impl -> poller out of connect_impl,
+    // otherwise the futures can't prove Send)
+    spawn_stats_poller(
+        app.clone(),
+        xray_path.clone(),
+        stop,
+        settings.auto_reconnect,
+        settings.api_port,
+    );
+
+    // public IP lookup through the tunnel
+    let app3 = app.clone();
+    let socks = settings.socks_port;
+    tauri::async_runtime::spawn(async move {
+        if let Ok(ip) = ipinfo::public_ip(Some(socks)).await {
+            let state = app3.state::<AppState>();
+            let mut t = state.tunnel.lock().await;
+            if t.connected_at.is_some() {
+                t.public_ip = Some(ip);
+                drop(t);
+                emit_status(&app3, "connected").await;
+            }
+        }
+    });
+
+    Ok(())
+}
+
+/// Stats poller + auto-reconnect watchdog. Spawned by `connect_impl`;
+/// standalone so the poller -> `connect_impl` -> poller async recursion
+/// doesn't make the futures non-Send.
+fn spawn_stats_poller(
+    app2: AppHandle,
+    xray_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    auto_reconnect: bool,
+    api_port: u16,
+) {
+    let mut poller_opt = Some(StatsPoller::new(xray_path.clone(), api_port));
+    let mut ticks: u32 = 0;
+    tauri::async_runtime::spawn(async move {
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let alive = {
+                let state = app2.state::<AppState>();
+                let t = state.tunnel.lock().await;
+                match &t.handle {
+                    Some(h) => h.is_alive(),
+                    None => false,
+                }
+            };
+            if !alive {
+                // core died — reconnect automatically if allowed
+                let (still_connected, budget) = {
+                    let state = app2.state::<AppState>();
+                    let t = state.tunnel.lock().await;
+                    (t.connected_at.is_some(), t.reconnect_budget.clone())
+                };
+                if still_connected {
+                    let remaining = budget.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                        |v| if v > 0 { Some(v - 1) } else { None },
+                    );
+                    if auto_reconnect && remaining.is_ok() {
+                        emit_status(&app2, "reconnecting").await;
+                        notify(&app2, "Tunnel dropped — reconnecting…");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let _ = connect_impl(app2.clone()).await;
+                    } else {
+                        disconnect_flow(app2.clone(), true).await;
+                    }
+                }
+                break;
+            }
+            let poll_result = {
+                let p = poller_opt.take();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let mut p = p.expect("poller");
+                    let r = p.poll();
+                    (r, p)
+                })
+                .await
+                .ok()
+                .and_then(|(r, p)| {
+                    poller_opt = Some(p);
+                    r.ok()
+                })
+            };
+            if let Some(delta) = poll_result {
+                let state = app2.state::<AppState>();
+                let mut t = state.tunnel.lock().await;
+                if t.connected_at.is_some() {
+                    t.session_down += delta.down_bytes;
+                    t.session_up += delta.up_bytes;
+                    let info = StatsInfo {
+                        down_bps: delta.down_bps,
+                        up_bps: delta.up_bps,
+                        total_down: t.session_down,
+                        total_up: t.session_up,
+                        uptime_ms: now_ms().saturating_sub(t.connected_at.unwrap_or(0)),
+                    };
+                    let persist_now = {
+                        ticks += 1;
+                        ticks % 10 == 0
+                    };
+                    if persist_now {
+                        let cid = t.active_config.as_ref().map(|c| c.id.clone());
+                        let dd = t.session_down.saturating_sub(t.persisted_down);
+                        let du = t.session_up.saturating_sub(t.persisted_up);
+                        t.persisted_down = t.session_down;
+                        t.persisted_up = t.session_up;
+                        drop(t);
+                        if dd + du > 0 {
+                            let mut store = state.store.lock().unwrap();
+                            store.record_usage(cid.as_deref(), dd, du);
+                            let _ = store.save(&state.store_path);
+                        }
+                    } else {
+                        drop(t);
+                    }
+                    emit(&app2, "pn://stats", &info);
+                }
+            }
+
+            // re-measure the real tunnel latency every ~30 s
+            ticks += 1;
+            if ticks % 30 == 0 {
+                let url = {
+                    let state = app2.state::<AppState>();
+                    let u = state.store.lock().unwrap().settings.test_url.clone();
+                    u
+                };
+                let port = {
+                    let state = app2.state::<AppState>();
+                    let p = state.store.lock().unwrap().settings.socks_port;
+                    p
+                };
+                if let Ok(ms) = latency::url_test(&url, port, Duration::from_secs(6)).await {
+                    let state = app2.state::<AppState>();
+                    let mut t = state.tunnel.lock().await;
+                    if t.connected_at.is_some() {
+                        t.ping_ms = Some(ms);
+                        drop(t);
+                        emit_status(&app2, "connected").await;
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+}
+
+#[tauri::command]
+async fn connect(app: AppHandle) -> Result<(), String> {
+    connect_impl(app).await
+}
+
+#[tauri::command]
+async fn disconnect(app: AppHandle) -> Result<(), String> {
+    let was_connected = {
+        let state = app.state::<AppState>();
+        let t = state.tunnel.lock().await;
+        t.connected_at.is_some()
+    };
+    if !was_connected {
+        return Ok(());
+    }
+    emit_status(&app, "disconnecting").await;
+    disconnect_flow(app.clone(), true).await;
+    notify(&app, "Disconnected — traffic is now direct.");
+    Ok(())
+}
+
+#[tauri::command]
+fn get_configs(app: AppHandle) -> Result<Vec<ServerConfig>, String> {
+    let state = app.state::<AppState>();
+    let configs = state.store.lock().unwrap().configs.clone();
+    Ok(configs)
+}
+
+#[tauri::command]
+fn add_links(app: AppHandle, text: String) -> Result<usize, String> {
+    let parsed = parse_links(&text);
+    if parsed.is_empty() {
+        return Err("No valid vless:// trojan:// vmess:// ss:// links found".into());
+    }
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    let mut added = 0;
+    for cfg in parsed {
+        if store.add_config(cfg) {
+            added += 1;
+        }
+    }
+    store.save(&state.store_path).map_err(|e| e.to_string())?;
+    if added == 0 {
+        return Err("Those configs already exist".into());
+    }
+    Ok(added)
+}
+
+#[tauri::command]
+async fn add_subscription(app: AppHandle, url: String) -> Result<usize, String> {
+    let cfgs = sub::fetch_subscription(&url).await?;
+    if cfgs.is_empty() {
+        return Err("Subscription returned no usable configs".into());
+    }
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    let mut added = 0;
+    for cfg in cfgs {
+        if store.add_config(cfg) {
+            added += 1;
+        }
+    }
+    store.upsert_subscription(&url, None);
+    store.save(&state.store_path).map_err(|e| e.to_string())?;
+    if added == 0 {
+        return Err("All configs from the subscription already exist".into());
+    }
+    Ok(added)
+}
+
+#[tauri::command]
+fn get_subscriptions(app: AppHandle) -> Result<Vec<Subscription>, String> {
+    let state = app.state::<AppState>();
+    let subs = state.store.lock().unwrap().subscriptions.clone();
+    Ok(subs)
+}
+
+#[tauri::command]
+async fn update_subscription(app: AppHandle, url: String) -> Result<usize, String> {
+    let cfgs = sub::fetch_subscription(&url).await?;
+    if cfgs.is_empty() {
+        return Err("Subscription returned no usable configs".into());
+    }
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    let mut added = 0;
+    for cfg in cfgs {
+        if store.add_config(cfg) {
+            added += 1;
+        }
+    }
+    store.upsert_subscription(&url, None);
+    store.save(&state.store_path).map_err(|e| e.to_string())?;
+    Ok(added)
+}
+
+#[tauri::command]
+fn remove_subscription(app: AppHandle, url: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    store.remove_subscription(&url);
+    store.save(&state.store_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_config(app: AppHandle, id: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    store.remove_config(&id);
+    store.save(&state.store_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn select_config(app: AppHandle, id: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    if !store.configs.iter().any(|c| c.id == id) {
+        return Err("Config not found".into());
+    }
+    store.selected = Some(id);
+    store.save(&state.store_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Real latency test for a single config.
+///
+/// If the config is the active tunnel we reuse it (a real HTTP request
+/// through the live SOCKS inbound). Otherwise we spin up a temporary
+/// Xray instance with only that outbound and measure through it — the
+/// same "URL test" V2Box / NetMod / v2rayN use.
+#[tauri::command]
+async fn test_latency(app: AppHandle, id: String) -> Result<u64, String> {
+    let state = app.state::<AppState>();
+    let cfg = {
+        let store = state.store.lock().unwrap();
+        store
+            .configs
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+            .ok_or_else(|| "Config not found".to_string())?
+    };
+    let settings = {
+        let store = state.store.lock().unwrap();
+        store.settings.clone()
+    };
+
+    // fast path: active tunnel
+    let (active_id, connected, socks_port) = {
+        let t = state.tunnel.lock().await;
+        (
+            t.active_config.as_ref().map(|c| c.id.clone()),
+            t.connected_at.is_some(),
+            settings.socks_port,
+        )
+    };
+    if connected && active_id.as_deref() == Some(id.as_str()) {
+        let url = settings.test_url.clone();
+        return latency::url_test(&url, socks_port, Duration::from_secs(8)).await;
+    }
+
+    // general path: temporary instance, real round trip
+    let xray_path = resolve_xray(&app)
+        .ok_or_else(|| "Xray core is not installed. Open Settings and press Download core.".to_string())?;
+    let test_url = settings.test_url.clone();
+    let opts = opts_of(&settings);
+    let ms = tauri::async_runtime::spawn_blocking(move || {
+        urltest::test_server(&xray_path, &cfg, opts, &test_url)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?
+    .latency_ms();
+
+    {
+        let mut store = state.store.lock().unwrap();
+        if let Some(c) = store.configs.iter_mut().find(|c| c.id == id) {
+            c.latency_ms = Some(ms);
+        }
+        let _ = store.save(&state.store_path);
+    }
+    Ok(ms)
+}
+
+#[tauri::command]
+async fn get_public_ip(app: AppHandle) -> Result<Option<String>, String> {
+    let state = app.state::<AppState>();
+    let connected = {
+        let t = state.tunnel.lock().await;
+        t.connected_at.is_some()
+    };
+    let socks = state.store.lock().unwrap().settings.socks_port;
+    if connected {
+        let cached = {
+            let t = state.tunnel.lock().await;
+            t.public_ip.clone()
+        };
+        if let Some(ip) = cached {
+            return Ok(Some(ip));
+        }
+        if let Ok(ip) = ipinfo::public_ip(Some(socks)).await {
+            let mut t = state.tunnel.lock().await;
+            if t.connected_at.is_some() {
+                t.public_ip = Some(ip.clone());
+            }
+            return Ok(Some(ip));
+        }
+        Ok(None)
+    } else {
+        Ok(ipinfo::public_ip(None).await.ok())
+    }
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle) -> Result<Settings, String> {
+    Ok(settings_of(&app))
+}
+
+#[tauri::command]
+fn set_settings(app: AppHandle, patch: serde_json::Value) -> Result<Settings, String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    let mut s = store.settings.clone();
+
+    let connected = false; // ports are guarded below
+    let _ = connected;
+
+    let get_u16 = |v: &serde_json::Value| v.as_u64().map(|x| x as u16);
+    let get_i32 = |v: &serde_json::Value| v.as_i64().map(|x| x as i32);
+    if let Some(v) = patch.get("socksPort").and_then(get_u16) {
+        s.socks_port = v;
+    }
+    if let Some(v) = patch.get("httpPort").and_then(get_u16) {
+        s.http_port = v;
+    }
+    if let Some(v) = patch.get("apiPort").and_then(get_u16) {
+        s.api_port = v;
+    }
+    if let Some(v) = patch.get("setSystemProxy").and_then(|v| v.as_bool()) {
+        s.set_system_proxy = v;
+    }
+    if let Some(v) = patch.get("autoConnect").and_then(|v| v.as_bool()) {
+        s.auto_connect = v;
+    }
+    if let Some(v) = patch.get("minimizeToTray").and_then(|v| v.as_bool()) {
+        s.minimize_to_tray = v;
+    }
+    if let Some(v) = patch.get("launchAtStartup").and_then(|v| v.as_bool()) {
+        s.launch_at_startup = v;
+    }
+    if let Some(v) = patch.get("sniffing").and_then(|v| v.as_bool()) {
+        s.sniffing = v;
+    }
+    if let Some(v) = patch.get("bypassLan").and_then(|v| v.as_bool()) {
+        s.bypass_lan = v;
+    }
+    // v1.2 advanced settings
+    if let Some(v) = patch.get("allowLan").and_then(|v| v.as_bool()) {
+        s.allow_lan = v;
+    }
+    if let Some(v) = patch.get("routingMode").and_then(|v| v.as_str()) {
+        s.routing_mode = if v.eq_ignore_ascii_case("global") { "global".into() } else { "rule".into() };
+    }
+    if let Some(v) = patch.get("blockAds").and_then(|v| v.as_bool()) {
+        s.block_ads = v;
+    }
+    if let Some(v) = patch.get("muxEnabled").and_then(|v| v.as_bool()) {
+        s.mux_enabled = v;
+    }
+    if let Some(v) = patch.get("muxConcurrency").and_then(get_i32) {
+        s.mux_concurrency = v.clamp(1, 128);
+    }
+    if let Some(v) = patch.get("tcpFastOpen").and_then(|v| v.as_bool()) {
+        s.tcp_fast_open = v;
+    }
+    if let Some(v) = patch.get("allowInsecure").and_then(|v| v.as_bool()) {
+        s.allow_insecure = v;
+    }
+    if let Some(v) = patch.get("fragmentEnabled").and_then(|v| v.as_bool()) {
+        s.fragment_enabled = v;
+    }
+    if let Some(v) = patch.get("fragmentPackets").and_then(|v| v.as_str()) {
+        let v = v.trim();
+        if !v.is_empty() {
+            s.fragment_packets = v.to_string();
+        }
+    }
+    if let Some(v) = patch.get("fragmentLength").and_then(|v| v.as_str()) {
+        let v = v.trim();
+        if !v.is_empty() {
+            s.fragment_length = v.to_string();
+        }
+    }
+    if let Some(v) = patch.get("fragmentInterval").and_then(|v| v.as_str()) {
+        let v = v.trim();
+        if !v.is_empty() {
+            s.fragment_interval = v.to_string();
+        }
+    }
+    if let Some(v) = patch.get("protectDns").and_then(|v| v.as_bool()) {
+        s.protect_dns = v;
+    }
+    if let Some(v) = patch.get("testUrl").and_then(|v| v.as_str()) {
+        let v = v.trim();
+        if v.starts_with("http://") || v.starts_with("https://") {
+            s.test_url = v.to_string();
+        }
+    }
+    if let Some(v) = patch.get("autoReconnect").and_then(|v| v.as_bool()) {
+        s.auto_reconnect = v;
+    }
+    if let Some(v) = patch.get("notifications").and_then(|v| v.as_bool()) {
+        s.notifications = v;
+    }
+
+    // ports must not collide
+    if s.socks_port == s.http_port || s.socks_port == s.api_port || s.http_port == s.api_port {
+        return Err("Ports must be different from each other".into());
+    }
+
+    store.settings = s.clone();
+    store.save(&state.store_path).map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+#[tauri::command]
+async fn get_usage(app: AppHandle) -> Result<UsageDto, String> {
+    let state = app.state::<AppState>();
+    let mut dto = {
+        let store = state.store.lock().unwrap();
+        UsageDto {
+            total_down: store.usage.total_down,
+            total_up: store.usage.total_up,
+            per_config: store.usage.per_config.clone(),
+        }
+    };
+    // include live session of the active config
+    let live = {
+        let t = state.tunnel.lock().await;
+        t.active_config
+            .as_ref()
+            .map(|c| (c.id.clone(), t.session_down, t.session_up))
+    };
+    if let Some((id, sd, su)) = live {
+        let entry = dto.per_config.entry(id).or_default();
+        entry.down += sd;
+        entry.up += su;
+        dto.total_down += sd;
+        dto.total_up += su;
+    }
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn core_status(app: AppHandle) -> Result<CoreInfo, String> {
+    Ok(core_info(&app).await)
+}
+
+#[tauri::command]
+async fn core_download(app: AppHandle) -> Result<(), String> {
+    // refuse while running
+    {
+        let state = app.state::<AppState>();
+        let t = state.tunnel.lock().await;
+        if t.connected_at.is_some() {
+            return Err("Disconnect before updating the core".into());
+        }
+    }
+    let dir = data_dir(&app).join("core");
+    let platform = dl::CorePlatform::current();
+
+    let progress_app = app.clone();
+    let progress = move |received: u64, total: u64| {
+        emit(
+            &progress_app,
+            "pn://core",
+            CoreProgress {
+                stage: "downloading",
+                received,
+                total,
+                message: None,
+            },
+        );
+    };
+    emit(
+        &app,
+        "pn://core",
+        CoreProgress {
+            stage: "downloading",
+            received: 0,
+            total: 0,
+            message: None,
+        },
+    );
+
+    dl::download_core(&dir, platform, &progress).await?;
+
+    emit(
+        &app,
+        "pn://core",
+        CoreProgress {
+            stage: "extracting",
+            received: 0,
+            total: 0,
+            message: None,
+        },
+    );
+
+    // invalidate version cache
+    {
+        let state = app.state::<AppState>();
+        *state.core_cache.lock().unwrap() = None;
+    }
+
+    emit(
+        &app,
+        "pn://core",
+        CoreProgress {
+            stage: "done",
+            received: 0,
+            total: 0,
+            message: None,
+        },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn open_logs(app: AppHandle) -> Result<(), String> {
+    let dir = data_dir(&app).join("logs");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------
+// Tray
+// ---------------------------------------------------------------------
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::TrayIconBuilder;
+
+    let show_item = MenuItem::with_id(app, "show", "Show PandaNet", true, None::<&str>)?;
+    let connect_item = MenuItem::with_id(app, "connect", "Connect", true, None::<&str>)?;
+    let disconnect_item =
+        MenuItem::with_id(app, "disconnect", "Disconnect", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &connect_item, &disconnect_item, &quit_item])?;
+
+    // NOTE: exactly ONE tray icon is created here in code. tauri.conf.json
+    // must NOT also declare app.trayIcon or Windows shows two icons.
+    TrayIconBuilder::with_id("main")
+        .icon(app.default_window_icon().unwrap().clone())
+        .tooltip("PandaNet")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_main(app),
+            "connect" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = connect(app).await;
+                });
+            }
+            "disconnect" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = disconnect(app).await;
+                });
+            }
+            "quit" => {
+                // full cleanup happens on Exit
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let tauri::tray::TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+// ---------------------------------------------------------------------
+// App entry
+// ---------------------------------------------------------------------
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        // start hidden when launched by Windows autostart (extra --hidden arg)
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
+        .setup(|app| {
+            let store_path = data_dir(app.handle()).join("pandanet.json");
+            app.manage(AppState::new(store_path));
+            build_tray(app.handle())?;
+
+            let handle = app.handle().clone();
+
+            // launched silently (autostart)? keep the window hidden
+            if std::env::args().any(|a| a == "--hidden") {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
+            // auto-connect on launch
+            let h = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let (auto, has_cfg) = {
+                    let state = h.state::<AppState>();
+                    let store = state.store.lock().unwrap();
+                    (
+                        store.settings.auto_connect,
+                        store.selected.is_some()
+                            && store
+                                .configs
+                                .iter()
+                                .any(|c| Some(&c.id) == store.selected.as_ref()),
+                    )
+                };
+                if auto && has_cfg {
+                    let _ = connect(h).await;
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let minimize = settings_of(app).minimize_to_tray;
+                if minimize {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                // if not minimizing: let it close; the Exit event cleans up
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            connect,
+            disconnect,
+            get_configs,
+            add_links,
+            add_subscription,
+            get_subscriptions,
+            update_subscription,
+            remove_subscription,
+            remove_config,
+            select_config,
+            test_latency,
+            get_public_ip,
+            get_settings,
+            set_settings,
+            get_usage,
+            core_status,
+            core_download,
+            open_logs,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building PandaNet")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                // synchronous best-effort cleanup so we never leave the
+                // system proxy broken
+                let state = app.state::<AppState>();
+                let tunnel = state.tunnel.try_lock();
+                if let Ok(mut t) = tunnel {
+                    t.poller_stop.store(true, Ordering::SeqCst);
+                    if let Some(h) = t.handle.take() {
+                        h.kill();
+                    }
+                    if let Some(b) = t.proxy_backup.take() {
+                        let _ = sysproxy::restore(&b);
+                    } else {
+                        let _ = sysproxy::clear();
+                    }
+                };
+            }
+        });
+}
+

@@ -1,0 +1,452 @@
+import { useEffect, useState } from "react";
+import {
+  Download,
+  FolderOpen,
+  RefreshCw,
+  Cpu,
+  Globe2,
+  Monitor,
+  ShieldCheck,
+  Power,
+  Zap,
+  ShieldAlert,
+  Activity,
+  BellRing,
+  Wifi,
+} from "lucide-react";
+import Toggle from "../components/Toggle";
+import { useApp } from "../state/AppContext";
+import type { CoreProgress } from "../lib/types";
+
+export default function SettingsPage() {
+  const { settings, saveSettings, core, coreDownload, openLogs, backend, toast } = useApp();
+  const [progress, setProgress] = useState<CoreProgress | null>(null);
+  const [dlBusy, setDlBusy] = useState(false);
+
+  useEffect(() => {
+    if (backend.kind !== "tauri") return;
+    let un: (() => void) | null = null;
+    let dead = false;
+    backend.onCoreProgress((p) => setProgress(p)).then((f) => {
+      if (dead) f();
+      else un = f;
+    });
+    return () => {
+      dead = true;
+      un?.();
+    };
+  }, [backend]);
+
+  const doDownload = async () => {
+    setDlBusy(true);
+    setProgress({ stage: "downloading", received: 0, total: 0, message: null });
+    await coreDownload();
+    setDlBusy(false);
+    setProgress(null);
+  };
+
+  const save = (patch: Parameters<typeof saveSettings>[0]) =>
+    saveSettings(patch).catch((e) => toast("err", String((e as Error).message ?? e)));
+
+  return (
+    <div className="page">
+      <div className="page-header">
+        <div>
+          <div className="page-title">Settings</div>
+          <div className="page-sub">Tuned for you, stored on this device</div>
+        </div>
+      </div>
+
+      {/* ---------- Xray core ---------- */}
+      <div className="section-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <Cpu size={15} /> Xray core
+      </div>
+      <div className="settings-group glass">
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">
+              Core status
+              <span className={`latency-badge ${core.installed ? "good" : "bad"}`}>
+                {core.installed ? `v${core.version}` : "not installed"}
+              </span>
+            </div>
+            <div className="setting-desc">
+              {core.installed ? (
+                <>
+                  Official Xray-core from <b>github.com/XTLS/Xray-core</b>
+                  {core.path ? (
+                    <>
+                      {" "}
+                      ·{" "}
+                      <span className="mono" style={{ wordBreak: "break-all" }} title={core.path}>
+                        {core.path}
+                      </span>
+                    </>
+                  ) : null}
+                </>
+              ) : (
+                "Download the official Xray-core binary (~15 MB). Required before connecting."
+              )}
+            </div>
+            {progress && progress.stage === "downloading" && (
+              <>
+                <div className="progress">
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${progress.total ? Math.min(100, (progress.received / progress.total) * 100) : 8}%` }}
+                  />
+                </div>
+                <div className="progress-text">
+                  {progress.total
+                    ? `${(progress.received / 1048576).toFixed(1)} / ${(progress.total / 1048576).toFixed(1)} MB`
+                    : "starting…"}
+                </div>
+              </>
+            )}
+            {progress && progress.stage === "extracting" && <div className="progress-text">extracting…</div>}
+          </div>
+          <div className="setting-control">
+            <button className="btn btn-ghost btn-sm" onClick={doDownload} disabled={dlBusy}>
+              {dlBusy ? <span className="spin" /> : core.installed ? <RefreshCw /> : <Download />}
+              {core.installed ? "Re-download" : "Download core"}
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => void openLogs()}
+              title="Open the folder with core logs"
+            >
+              <FolderOpen /> Logs
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* ---------- Proxy ---------- */}
+      <div className="section-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <Globe2 size={15} /> Proxy
+      </div>
+      <div className="settings-group glass">
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Routing mode</div>
+            <div className="setting-desc">
+              <b>Rule</b> keeps local/LAN traffic direct. <b>Global</b> sends everything through the tunnel.
+            </div>
+          </div>
+          <div className="setting-control">
+            <div className="segmented">
+              <button
+                className={settings.routingMode === "rule" ? "seg-btn active" : "seg-btn"}
+                onClick={() => save({ routingMode: "rule" })}
+              >
+                Rule
+              </button>
+              <button
+                className={settings.routingMode === "global" ? "seg-btn active" : "seg-btn"}
+                onClick={() => save({ routingMode: "global" })}
+              >
+                Global
+              </button>
+            </div>
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Local ports</div>
+            <div className="setting-desc">SOCKS5 and HTTP listeners on 127.0.0.1. Change if something else uses these ports.</div>
+          </div>
+          <div className="setting-control">
+            <div className="port-field">
+              <label>SOCKS</label>
+              <input
+                className="input input-num"
+                type="number"
+                min={1024}
+                max={65535}
+                value={settings.socksPort}
+                onChange={(e) => {
+                  const v = parseInt(e.target.value, 10);
+                  if (!isNaN(v) && v >= 1024 && v <= 65535 && v !== settings.httpPort && v !== settings.apiPort) {
+                    void save({ socksPort: v });
+                  }
+                }}
+              />
+            </div>
+            <div className="port-field">
+              <label>HTTP</label>
+              <input
+                className="input input-num"
+                type="number"
+                min={1024}
+                max={65535}
+                value={settings.httpPort}
+                onChange={(e) => {
+                  const v = parseInt(e.target.value, 10);
+                  if (!isNaN(v) && v >= 1024 && v <= 65535 && v !== settings.socksPort && v !== settings.apiPort) {
+                    void save({ httpPort: v });
+                  }
+                }}
+              />
+            </div>
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Set system proxy automatically</div>
+            <div className="setting-desc">Route your whole system through the tunnel while connected (restores your old settings on disconnect).</div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.setSystemProxy} onChange={(v) => void save({ setSystemProxy: v })} />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Keep LAN traffic direct</div>
+            <div className="setting-desc">Private addresses (192.168.x, 10.x, 172.16–31.x, localhost) bypass the tunnel.</div>
+          </div>
+          <div className="setting-control">
+            <Toggle
+              on={settings.bypassLan}
+              onChange={(v) => void save({ bypassLan: v })}
+              disabled={settings.routingMode === "global"}
+            />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Block ads at the core</div>
+            <div className="setting-desc">Rule mode only — drops known ad domains (geosite:category-ads-all) before they load.</div>
+          </div>
+          <div className="setting-control">
+            <Toggle
+              on={settings.blockAds}
+              onChange={(v) => void save({ blockAds: v })}
+              disabled={settings.routingMode === "global"}
+            />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">
+              <Wifi size={13} style={{ verticalAlign: -2, marginRight: 4 }} />
+              Allow devices on my network
+            </div>
+            <div className="setting-desc">
+              Share the tunnel with phones/PCs on the same Wi-Fi. They connect to this computer's IP, port {settings.socksPort}.
+            </div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.allowLan} onChange={(v) => void save({ allowLan: v })} />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Traffic sniffing</div>
+            <div className="setting-desc">Lets the core route by domain instead of IP. Slightly smarter routing; safe to keep on.</div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.sniffing} onChange={(v) => void save({ sniffing: v })} />
+          </div>
+        </div>
+      </div>
+
+      {/* ---------- Performance ---------- */}
+      <div className="section-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <Zap size={15} /> Performance &amp; network
+      </div>
+      <div className="settings-group glass">
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Multiplexing (Mux)</div>
+            <div className="setting-desc">
+              Reuses one connection for many requests — less overhead on some servers. Automatically disabled for XTLS Vision configs (incompatible).
+            </div>
+          </div>
+          <div className="setting-control">
+            {settings.muxEnabled && (
+              <div className="port-field">
+                <label>Streams</label>
+                <input
+                  className="input input-num"
+                  type="number"
+                  min={1}
+                  max={128}
+                  value={settings.muxConcurrency}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value, 10);
+                    if (!isNaN(v) && v >= 1 && v <= 128) void save({ muxConcurrency: v });
+                  }}
+                />
+              </div>
+            )}
+            <Toggle on={settings.muxEnabled} onChange={(v) => void save({ muxEnabled: v })} />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">TCP Fast Open</div>
+            <div className="setting-desc">Saves one round trip when establishing connections (needs server + network support).</div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.tcpFastOpen} onChange={(v) => void save({ tcpFastOpen: v })} />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">TLS fragmentation (DPI bypass)</div>
+            <div className="setting-desc">
+              Splits the TLS ClientHello into small fragments — the NetMod-style trick that defeats ISP throttling/DPI blocks on TLS-based configs.
+            </div>
+          </div>
+          <div className="setting-control">
+            {settings.fragmentEnabled && (
+              <div className="port-field">
+                <label>Mode</label>
+                <select
+                  className="input select"
+                  value={settings.fragmentPackets}
+                  onChange={(e) => void save({ fragmentPackets: e.target.value })}
+                >
+                  <option value="tlshello">TLS hello</option>
+                  <option value="1-3">1–3 packets</option>
+                  <option value="0-100">0–100 packets</option>
+                </select>
+              </div>
+            )}
+            <Toggle on={settings.fragmentEnabled} onChange={(v) => void save({ fragmentEnabled: v })} />
+          </div>
+        </div>
+      </div>
+
+      {/* ---------- Security ---------- */}
+      <div className="section-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <ShieldCheck size={15} /> Security &amp; DNS
+      </div>
+      <div className="settings-group glass">
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">DNS leak protection</div>
+            <div className="setting-desc">
+              Resolves domains through the encrypted tunnel (1.1.1.1 via proxy) instead of your ISP's DNS, so lookups can't be seen or blocked.
+            </div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.protectDns} onChange={(v) => void save({ protectDns: v })} />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">
+              <ShieldAlert size={13} style={{ verticalAlign: -2, marginRight: 4, color: "var(--warn, #f5a623)" }} />
+              Skip certificate verification
+            </div>
+            <div className="setting-desc">
+              Only enable if your server uses a self-signed certificate. Reduces security — turn off otherwise.
+            </div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.allowInsecure} onChange={(v) => void save({ allowInsecure: v })} />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">
+              <Activity size={13} style={{ verticalAlign: -2, marginRight: 4 }} />
+              Latency test URL
+            </div>
+            <div className="setting-desc">
+              The endpoint used for the real URL-test ping (measured through the tunnel, like NetMod / V2Box). Must return 204/200.
+            </div>
+          </div>
+          <div className="setting-control">
+            <input
+              className="input"
+              style={{ width: 280 }}
+              type="url"
+              value={settings.testUrl}
+              spellCheck={false}
+              onChange={(e) => {
+                const v = e.target.value.trim();
+                if (v.startsWith("http://") || v.startsWith("https://")) void save({ testUrl: v });
+              }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* ---------- App behaviour ---------- */}
+      <div className="section-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <Monitor size={15} /> App
+      </div>
+      <div className="settings-group glass">
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">
+              <BellRing size={13} style={{ verticalAlign: -2, marginRight: 4 }} />
+              Windows notifications
+            </div>
+            <div className="setting-desc">Toast notification when the VPN connects, disconnects or fails.</div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.notifications} onChange={(v) => void save({ notifications: v })} />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Auto-reconnect</div>
+            <div className="setting-desc">If the tunnel drops, PandaNet tries to bring it back automatically (up to 5 times).</div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.autoReconnect} onChange={(v) => void save({ autoReconnect: v })} />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Launch PandaNet at Windows startup</div>
+            <div className="setting-desc">Starts quietly in the tray so the tunnel is one click away.</div>
+          </div>
+          <div className="setting-control">
+            <Toggle
+              on={settings.launchAtStartup}
+              onChange={async (v) => {
+                try {
+                  await backend.setAutostart(v);
+                  await saveSettings({ launchAtStartup: v });
+                } catch (e) {
+                  toast("err", `Could not ${v ? "enable" : "disable"} autostart: ${String((e as Error).message ?? e)}`);
+                }
+              }}
+            />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Auto-connect on launch</div>
+            <div className="setting-desc">Connect to the selected config as soon as the app starts.</div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.autoConnect} onChange={(v) => void save({ autoConnect: v })} />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Keep running in tray</div>
+            <div className="setting-desc">The close button hides the window instead of quitting; use the tray icon to exit.</div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.minimizeToTray} onChange={(v) => void save({ minimizeToTray: v })} />
+          </div>
+        </div>
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 11.5, color: "var(--faint)" }}>
+        <ShieldCheck size={13} />
+        Settings apply instantly — no restart needed. Core engine: official Xray-core (XTLS project).
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8, fontSize: 11.5, color: "var(--faint)" }}>
+        <Power size={13} />
+        {backend.kind === "mock" ? "Browser demo mode — run the Tauri app for the full experience." : "Running inside Tauri — full experience active."}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,411 @@
+//! Integration test: runs the REAL Xray binary.
+//!
+//! Skipped when no xray binary is found (env `PANDANET_XRAY_BIN` or common
+//! locations). Verified with the official Xray-linux-64 release.
+//!
+//! What it proves end-to-end:
+//!   1. generated client config boots a real xray (socks + http + api inbounds)
+//!   2. traffic through the socks inbound is counted by the stats API
+//!   3. StatsPoller computes correct deltas
+//!   4. a generated VLESS outbound talks to a generated VLESS inbound (full
+//!      proxy loop through two xray processes)
+//!   5. process kill works
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pandanet_core::link::parse_link;
+use pandanet_core::process::{spawn_xray, xray_version};
+use pandanet_core::stats::{query_all, query_traffic, StatsPoller};
+use pandanet_core::xrayconf::{
+    build_config, build_test_server_config, build_test_server_config_tls, BuildOpts,
+    CorePorts, FragmentOpts, RoutingMode,
+};
+use pandanet_core::{latency, urltest, ProxyTarget};
+
+fn find_xray() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("PANDANET_XRAY_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let candidates = [
+        "/home/z/my-project/work/xray-linux/xray",
+        "/usr/local/bin/xray",
+        "/usr/bin/xray",
+        "xray",
+    ];
+    for c in candidates {
+        if let Ok(out) = Command::new(c).arg("version").output() {
+            if out.status.success() {
+                return Some(PathBuf::from(c));
+            }
+        }
+    }
+    None
+}
+
+/// A tiny HTTP server that replies with `size` bytes of payload.
+fn spawn_http_server(port: u16, size: usize) -> std::thread::JoinHandle<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind test http server");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf); // read request (we don't care)
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                size
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < size {
+                let n = std::cmp::min(chunk.len(), size - sent);
+                if stream.write_all(&chunk[..n]).is_err() {
+                    break;
+                }
+                sent += n;
+            }
+            let _ = stream.flush();
+        }
+    })
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("pandanet-test-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn full_loop_with_real_xray() {
+    let Some(xray) = find_xray() else {
+        eprintln!("SKIP: no xray binary found (set PANDANET_XRAY_BIN)");
+        return;
+    };
+    println!("using xray at {}", xray.display());
+
+    // ---- 1. version ----
+    let ver = xray_version(&xray).expect("xray version");
+    println!("xray version: {}", ver);
+    assert!(!ver.is_empty());
+
+    // ---- local test HTTP origin on 18080 ----
+    let http_port = 18080;
+    let origin = spawn_http_server(http_port, 5 * 1024 * 1024);
+
+    // ---- VLESS server xray on 20443 ----
+    let uuid = "0f12aaaa-bbbb-cccc-dddd-eeeeffff1111";
+    let server_dir = temp_dir("server");
+    let server_conf = server_dir.join("server.json");
+    std::fs::write(&server_conf, serde_json::to_vec(&build_test_server_config(20443, uuid)).unwrap()).unwrap();
+    let server = spawn_xray(&xray, &server_conf, &server_dir.join("server.log")).expect("spawn server xray");
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(server.is_alive(), "server xray should stay alive");
+
+    // ---- client xray: vless outbound -> 127.0.0.1:20443 ----
+    let client_dir = temp_dir("client");
+    let client_conf = client_dir.join("client.json");
+    let link = format!("vless://{}@127.0.0.1:20443?security=none&type=tcp#loopback", uuid);
+    let cfg = parse_link(&link).expect("parse loopback link");
+    let ports = CorePorts {
+        socks: 20808,
+        http: 20809,
+        api: 25490,
+    };
+    let conf = build_config(&ProxyTarget::Server(cfg), ports, BuildOpts::default());
+    std::fs::write(&client_conf, serde_json::to_vec(&conf).unwrap()).unwrap();
+    let client = spawn_xray(&xray, &client_conf, &client_dir.join("client.log")).expect("spawn client xray");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(client.is_alive(), "client xray should stay alive: see log");
+
+    // ---- 2. fetch through SOCKS ----
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let fetched = rt.block_on(async {
+        let proxy = reqwest::Proxy::all("socks5h://127.0.0.1:20808").unwrap();
+        let c = reqwest::Client::builder().proxy(proxy).timeout(Duration::from_secs(20)).build().unwrap();
+        c.get(format!("http://127.0.0.1:{}/big.bin", http_port)).send().await
+    });
+    match fetched {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = rt.block_on(async { resp.bytes().await.unwrap() });
+            println!("socks fetch status={} len={}", status, body.len());
+            assert_eq!(body.len(), 5 * 1024 * 1024, "should download exactly 5MB");
+        }
+        Err(e) => panic!("socks fetch failed: {e}\n--- client log ---\n{}", std::fs::read_to_string(client_dir.join("client.log")).unwrap_or_default()),
+    }
+
+    // ---- 3. fetch through HTTP proxy inbound ----
+    let fetched2 = rt.block_on(async {
+        let proxy = reqwest::Proxy::all("http://127.0.0.1:20809").unwrap();
+        let c = reqwest::Client::builder().proxy(proxy).timeout(Duration::from_secs(20)).build().unwrap();
+        c.get(format!("http://127.0.0.1:{}/big.bin", http_port)).send().await
+    });
+    match fetched2 {
+        Ok(resp) => {
+            let body = rt.block_on(async { resp.bytes().await.unwrap() });
+            println!("http-proxy fetch len={}", body.len());
+            assert_eq!(body.len(), 5 * 1024 * 1024);
+        }
+        Err(e) => panic!("http fetch failed: {e}"),
+    }
+
+    // ---- 4. stats counters grew ----
+    std::thread::sleep(Duration::from_millis(400));
+    let counters = query_traffic(&xray, ports.api).expect("query stats");
+    println!("counters: down={} up={}", counters.downlink, counters.uplink);
+    assert!(counters.downlink >= 10 * 1024 * 1024, "socks-in downlink should count >=10MB, got {}", counters.downlink);
+    assert!(counters.uplink > 0);
+
+    let all = query_all(&xray, ports.api).unwrap();
+    println!("counter names: {:?}", all.keys().collect::<Vec<_>>());
+    assert!(all.keys().any(|k| k.contains("inbound>>>socks-in")));
+
+    // ---- 5. StatsPoller deltas ----
+    let mut poller = StatsPoller::new(xray.clone(), ports.api);
+    let _ = poller.poll(); // baseline
+    std::thread::sleep(Duration::from_millis(300));
+    // generate a bit more traffic
+    let _ = rt.block_on(async {
+        let proxy = reqwest::Proxy::all("socks5h://127.0.0.1:20808").unwrap();
+        let c = reqwest::Client::builder().proxy(proxy).timeout(Duration::from_secs(20)).build().unwrap();
+        c.get(format!("http://127.0.0.1:{}/big.bin", http_port)).send().await
+    });
+    std::thread::sleep(Duration::from_millis(700));
+    let delta = poller.poll().expect("poll delta");
+    println!("delta: down_bytes={} down_bps={}", delta.down_bytes, delta.down_bps);
+    assert!(delta.down_bytes > 0, "delta should see the new traffic");
+
+    // ---- 6. latency ----
+    let ms = latency::tcp_ping("127.0.0.1", 20443, Duration::from_secs(3)).expect("latency");
+    println!("latency to local vless: {}ms", ms);
+    assert!(ms < 1000);
+
+    // ---- 7. shutdown ----
+    client.kill();
+    assert!(!client.is_alive());
+    server.kill();
+    assert!(!server.is_alive());
+    // NOTE: the origin http thread is detached on purpose (accept loop has no
+    // stop signal); the test process exiting reaps it.
+
+    println!("ALL INTEGRATION CHECKS PASSED");
+}
+
+// ---------------------------------------------------------------------
+// v1.2: config validation suite — every generated variant must be accepted
+// by the REAL xray binary (`xray run -test`).
+// ---------------------------------------------------------------------
+
+fn validate_config(xray: &PathBuf, conf: &serde_json::Value, label: &str) {
+    let dir = temp_dir("validate");
+    let path = dir.join(format!("{}.json", label));
+    std::fs::write(&path, serde_json::to_vec(conf).unwrap()).unwrap();
+    let out = Command::new(xray)
+        .args(["run", "-test", "-c"])
+        .arg(&path)
+        .output()
+        .expect("run xray -test");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let ok = out.status.success() && !stdout.contains("[Error]") && !stderr.contains("[Error]");
+    assert!(
+        ok,
+        "config `{}` rejected by real xray:\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        label, stdout, stderr
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn config_variants_pass_real_xray_validation() {
+    let Some(xray) = find_xray() else {
+        eprintln!("SKIP: no xray binary found (set PANDANET_XRAY_BIN)");
+        return;
+    };
+    let ports = CorePorts { socks: 21808, http: 21809, api: 26490 };
+
+    // 1. VLESS + TLS + Vision flow (the PandaNet main scenario)
+    let vision = parse_link(
+        "vless://0f12aaaa-bbbb-cccc-dddd-eeeeffff1111@vpn.pandanet.site:443?security=tls&sni=vpn.pandanet.site&type=tcp&flow=xtls-rprx-vision&fp=chrome#vision",
+    )
+    .unwrap();
+    validate_config(&xray, &build_config(&ProxyTarget::Server(vision.clone()), ports, BuildOpts::default()), "vless-tls-vision");
+
+    // 2. Vision + mux requested -> mux auto-disabled, must still validate
+    let mux_opts = BuildOpts { mux: true, mux_concurrency: 8, ..Default::default() };
+    validate_config(&xray, &build_config(&ProxyTarget::Server(vision.clone()), ports, mux_opts), "vless-vision-mux-off");
+
+    // 3. VLESS + REALITY
+    let reality = parse_link(
+        "vless://0f12aaaa-bbbb-cccc-dddd-eeeeffff1111@1.2.3.4:443?security=reality&pbk=GkbJMBk5Ex5m1Qf-fc3hMoPYayBJkNBCbwZABXy2jwQ&sid=ab12&fp=chrome&sni=www.microsoft.com&type=tcp#reality",
+    )
+    .unwrap();
+    validate_config(&xray, &build_config(&ProxyTarget::Server(reality), ports, BuildOpts::default()), "vless-reality");
+
+    // 4. Fragment chain (DPI bypass)
+    let frag = parse_link(
+        "vless://0f12aaaa-bbbb-cccc-dddd-eeeeffff1111@vpn.pandanet.site:443?security=tls&sni=vpn.pandanet.site&type=tcp#frag",
+    )
+    .unwrap();
+    let frag_opts = BuildOpts { fragment: Some(FragmentOpts::default()), ..Default::default() };
+    validate_config(&xray, &build_config(&ProxyTarget::Server(frag), ports, frag_opts), "fragment-chain");
+
+    // 5. Global routing + allow LAN
+    let plain = parse_link("vless://0f12aaaa-bbbb-cccc-dddd-eeeeffff1111@1.2.3.4:443?security=tls&type=tcp#plain").unwrap();
+    let global = BuildOpts { routing_mode: RoutingMode::Global, allow_lan: true, ..Default::default() };
+    validate_config(&xray, &build_config(&ProxyTarget::Server(plain.clone()), ports, global), "global-allowlan");
+
+    // 6. Rule mode + block ads (needs geosite assets next to the xray binary)
+    let ads = BuildOpts { block_ads: true, ..Default::default() };
+    validate_config(&xray, &build_config(&ProxyTarget::Server(plain.clone()), ports, ads), "rule-blockads");
+
+    // 7. DNS protection on (default)
+    validate_config(&xray, &build_config(&ProxyTarget::Server(plain.clone()), ports, BuildOpts::default()), "dns-protect");
+
+    // 8. TCP Fast Open
+    let tfo = BuildOpts { tcp_fast_open: true, ..Default::default() };
+    validate_config(&xray, &build_config(&ProxyTarget::Server(plain), ports, tfo), "tcp-fast-open");
+
+    // 9. Lightweight (URL-test instance, no stats)
+    let light = BuildOpts { with_stats: false, ..Default::default() };
+    validate_config(
+        &xray,
+        &build_config(&ProxyTarget::Server(vision), CorePorts { socks: 21908, http: 0, api: 0 }, light),
+        "lightweight-urltest",
+    );
+
+    println!("ALL CONFIG VARIANTS VALIDATED BY REAL XRAY");
+}
+
+// ---------------------------------------------------------------------
+// v1.2: THE money test — VLESS + TLS + xtls-rprx-vision end to end with a
+// real TLS server. Servers that require Vision reject clients that omit the
+// flow, so this test fails on the pre-fix generator.
+// ---------------------------------------------------------------------
+
+#[test]
+fn vision_flow_e2e_with_real_tls() {
+    let Some(xray) = find_xray() else {
+        eprintln!("SKIP: no xray binary found (set PANDANET_XRAY_BIN)");
+        return;
+    };
+
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let cert = fixtures.join("cert.pem");
+    let key = fixtures.join("key.pem");
+    assert!(cert.is_file() && key.is_file(), "test fixtures missing");
+
+    // local origin
+    let origin_port = 18081;
+    let _origin = spawn_http_server(origin_port, 512 * 1024);
+
+    // VLESS + TLS + vision server on 20444
+    let uuid = "0f12aaaa-bbbb-cccc-dddd-eeeeffff1111";
+    let server_dir = temp_dir("vision-server");
+    let server_conf = server_dir.join("server.json");
+    std::fs::write(
+        &server_conf,
+        serde_json::to_vec(&build_test_server_config_tls(
+            20444,
+            uuid,
+            "xtls-rprx-vision",
+            cert.to_str().unwrap(),
+            key.to_str().unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let server = spawn_xray(&xray, &server_conf, &server_dir.join("server.log")).expect("spawn vision server");
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(server.is_alive(), "vision server should stay alive");
+
+    // client with flow in the link
+    let link = format!(
+        "vless://{}@127.0.0.1:20444?security=tls&sni=127.0.0.1&type=tcp&flow=xtls-rprx-vision&fp=chrome&allowInsecure=1#vision-e2e",
+        uuid
+    );
+    let cfg = parse_link(&link).expect("parse vision link");
+    let client_dir = temp_dir("vision-client");
+    let client_conf = client_dir.join("client.json");
+    let ports = CorePorts { socks: 20818, http: 20819, api: 25491 };
+    let conf = build_config(&ProxyTarget::Server(cfg), ports, BuildOpts::default());
+    std::fs::write(&client_conf, serde_json::to_vec(&conf).unwrap()).unwrap();
+    let client = spawn_xray(&xray, &client_conf, &client_dir.join("client.log")).expect("spawn vision client");
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(client.is_alive(), "vision client should stay alive");
+
+    // real fetch through the tunnel
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let fetched = rt.block_on(async {
+        let proxy = reqwest::Proxy::all("socks5h://127.0.0.1:20818").unwrap();
+        let c = reqwest::Client::builder().proxy(proxy).timeout(Duration::from_secs(20)).build().unwrap();
+        c.get(format!("http://127.0.0.1:{}/big.bin", origin_port)).send().await
+    });
+    match fetched {
+        Ok(resp) => {
+            let body = rt.block_on(async { resp.bytes().await.unwrap() });
+            println!("vision fetch len={}", body.len());
+            assert_eq!(body.len(), 512 * 1024, "vision tunnel should carry the payload");
+        }
+        Err(e) => panic!(
+            "VISION FLOW E2E FAILED: {e}\n--- client log ---\n{}\n--- server log ---\n{}",
+            std::fs::read_to_string(client_dir.join("client.log")).unwrap_or_default(),
+            std::fs::read_to_string(server_dir.join("server.log")).unwrap_or_default()
+        ),
+    }
+
+    // real URL test through this tunnel (the new latency metric)
+    let ms = rt
+        .block_on(async { latency::url_test(&format!("http://127.0.0.1:{}/big.bin", origin_port), 20818, Duration::from_secs(10)).await })
+        .expect("url test through vision tunnel");
+    println!("url_test through vision tunnel: {}ms", ms);
+    assert!(ms < 5000);
+
+    client.kill();
+    server.kill();
+    println!("VISION FLOW E2E PASSED (flow correctly emitted end-to-end)");
+}
+
+// ---------------------------------------------------------------------
+// v1.2: the per-config URL-test module (temporary instance) against a real
+// VLESS server.
+// ---------------------------------------------------------------------
+
+#[test]
+fn urltest_module_e2e() {
+    let Some(xray) = find_xray() else {
+        eprintln!("SKIP: no xray binary found (set PANDANET_XRAY_BIN)");
+        return;
+    };
+
+    let origin_port = 18082;
+    let _origin = spawn_http_server(origin_port, 256 * 1024);
+
+    let uuid = "0f12aaaa-bbbb-cccc-dddd-eeeeffff1111";
+    let server_dir = temp_dir("urltest-server");
+    let server_conf = server_dir.join("server.json");
+    std::fs::write(&server_conf, serde_json::to_vec(&build_test_server_config(20445, uuid)).unwrap()).unwrap();
+    let server = spawn_xray(&xray, &server_conf, &server_dir.join("server.log")).expect("spawn urltest server");
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(server.is_alive());
+
+    let link = format!("vless://{}@127.0.0.1:20445?security=none&type=tcp#urltest-target", uuid);
+    let cfg = parse_link(&link).unwrap();
+    let test_url = format!("http://127.0.0.1:{}/big.bin", origin_port);
+    let outcome = urltest::test_server(&xray, &cfg, BuildOpts::default(), &test_url)
+        .expect("per-config URL test should succeed");
+    println!("urltest::test_server measured {}ms", outcome.latency_ms());
+    assert!(outcome.latency_ms() < 5000);
+
+    server.kill();
+    println!("URLTEST MODULE E2E PASSED");
+}
