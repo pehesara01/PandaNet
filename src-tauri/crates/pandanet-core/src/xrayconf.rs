@@ -238,9 +238,12 @@ fn proxy_outbound(cfg: &ServerConfig, opts: &BuildOpts) -> Value {
                 "level": 0,
             });
             // CRITICAL: pass the flow (e.g. xtls-rprx-vision) — servers that
-            // require Vision reject clients that omit it.
+            // require Vision reject clients that omit it. Panels often emit
+            // flow=none / flow="" for plain TLS links: Xray rejects a literal
+            // "none" flow, so treat it as no flow.
             if let Some(flow) = cfg.meta.flow.as_deref() {
-                if !flow.is_empty() {
+                let flow = flow.trim();
+                if !flow.is_empty() && !flow.eq_ignore_ascii_case("none") {
                     user["flow"] = json!(flow);
                 }
             }
@@ -561,6 +564,24 @@ mod tests {
         assert_eq!(
             out["outbounds"][0]["settings"]["vnext"][0]["users"][0]["flow"],
             json!("xtls-rprx-vision")
+        );
+    }
+
+    #[test]
+    fn vless_flow_none_is_dropped() {
+        // Regression (v1.2.2): panels emit flow=none for plain TLS links;
+        // Xray rejects a literal "none" flow — it must be omitted.
+        let cfg = pandanet_cfg(Some("none"));
+        let out = build_config(
+            &ProxyTarget::Server(cfg),
+            CorePorts { socks: 10808, http: 10809, api: 15490 },
+            BuildOpts::default(),
+        );
+        assert!(
+            out["outbounds"][0]["settings"]["vnext"][0]["users"][0]
+                .get("flow")
+                .is_none(),
+            "flow=none must not be emitted"
         );
     }
 

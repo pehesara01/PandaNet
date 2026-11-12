@@ -1224,6 +1224,25 @@ pub fn run() {
             }
 
             // -----------------------------------------------------------------
+            // Small-screen fit (v1.2.2): never open larger than the monitor's
+            // work area — on 1366x768 laptops the old 1180x780 default covered
+            // the taskbar and read as "stuck fullscreen".
+            // -----------------------------------------------------------------
+            if let Some(win) = app.get_webview_window("main") {
+                if let (Ok(size), Ok(monitor)) = (win.inner_size(), win.current_monitor()) {
+                    if let Some(m) = monitor {
+                        let wa = m.work_area();
+                        let w = size.width.min(wa.size.width);
+                        let h = size.height.min(wa.size.height);
+                        if w < size.width || h < size.height {
+                            let _ = win.set_size(tauri::PhysicalSize::new(w, h));
+                            let _ = win.center();
+                        }
+                    }
+                }
+            }
+
+            // -----------------------------------------------------------------
             // Self-healing (v1.2.1): if a previous session (or another VPN
             // client) died while the system proxy pointed at a localhost
             // port that nothing is listening on any more, the whole

@@ -1,6 +1,6 @@
 [package]
 name = "pandanet"
-version = "1.2.1"
+version = "1.2.2"
 description = "PandaNet — Premium VPN client powered by Xray-core"
 authors = ["PandaNet"]
 edition = "2021"

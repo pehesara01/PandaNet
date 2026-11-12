@@ -105,7 +105,16 @@ fn get_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 /// Extract credentials@host:port from the authority part.
 /// Handles IPv6 hosts in brackets: [::1]:443
+/// The authority ends at the first '/': links like
+/// `vless://uuid@host:443/?type=tcp` (standard URI form, emitted by
+/// 3x-ui, netmod and most panels) carry a path part we must ignore.
 fn parse_authority(auth: &str) -> Option<(String, String, u16)> {
+    // cut any path component: authority ends at the first '/'
+    let auth = match auth.find('/') {
+        Some(i) => &auth[..i],
+        None => auth,
+    };
+    let auth = auth.trim();
     // credentials
     let (userinfo, hostport) = match auth.rfind('@') {
         Some(i) => (&auth[..i], &auth[i + 1..]),
@@ -121,7 +130,7 @@ fn parse_authority(auth: &str) -> Option<(String, String, u16)> {
         let i = hostport.rfind(':')?;
         (hostport[..i].to_string(), hostport[i + 1..].to_string())
     };
-    let port: u16 = port.parse().ok()?;
+    let port: u16 = port.trim().parse().ok()?;
     if host.is_empty() {
         return None;
     }
@@ -486,5 +495,62 @@ mod tests {
         let text = "vless://u1@h1.com:443?security=tls&type=tcp#a\ntrojan://p@h2.com:443#b\nnot a link\nhttps://example.com";
         let out = parse_links(text);
         assert_eq!(out.len(), 2);
+    }
+
+    // ---------------------------------------------------------------
+    // v1.2.2 regressions: real-world links from 3x-ui / netmod panels
+    // ---------------------------------------------------------------
+
+    /// The bug that broke the user's import: `host:443/?query` — a path
+    /// slash between port and query. Standard URI form; netmod/V2Box
+    /// accept it. The old parser fed "443/" into u16::parse and failed,
+    /// rejecting the link with "No valid links found".
+    #[test]
+    fn vless_uri_form_with_path_slash() {
+        let c = parse_link(
+            "vless://083ebc2a-0f2d-4fc1-8ce9-9e26a3a7b70b@104.64.213.182:443/?encryption=none&flow=none&security=tls&sni=www.microsoft.com&type=tcp&headerType=#Panda-Main",
+        )
+        .unwrap();
+        assert_eq!(c.host, "104.64.213.182");
+        assert_eq!(c.port, 443);
+        assert_eq!(c.security, "tls");
+        assert_eq!(c.sni.as_deref(), Some("www.microsoft.com"));
+        assert_eq!(c.network, "tcp");
+        assert_eq!(c.name, "Panda-Main");
+        // flow=none must parse but must NOT be emitted into xray config
+        assert_eq!(c.meta.flow.as_deref(), Some("none"));
+    }
+
+    /// Same URI form for trojan links and an explicit path segment.
+    #[test]
+    fn trojan_uri_form_with_path() {
+        let c = parse_link(
+            "trojan://pass123@example.com:443/trojan?security=tls&sni=example.com&type=tcp#TJ",
+        )
+        .unwrap();
+        assert_eq!(c.host, "example.com");
+        assert_eq!(c.port, 443);
+        assert_eq!(c.meta.password.as_deref(), Some("pass123"));
+        assert_eq!(c.security, "tls");
+    }
+
+    /// ws transport with a path, in URI form.
+    #[test]
+    fn vless_ws_uri_form() {
+        let c = parse_link(
+            "vless://u-id@cdn.example.com:443/wspath?encryption=none&security=tls&sni=cdn.example.com&type=ws&host=cdn.example.com&path=%2Fwspath#WS",
+        )
+        .unwrap();
+        assert_eq!(c.network, "ws");
+        assert_eq!(c.meta.path.as_deref(), Some("/wspath"));
+        assert_eq!(c.host, "cdn.example.com");
+    }
+
+    /// Whitespace / CR around pasted links must not break the line filter.
+    #[test]
+    fn pasted_text_with_whitespace() {
+        let text = "\r\n  vless://u@h.com:443?security=tls&type=tcp#x  \r\n";
+        let out = parse_links(text);
+        assert_eq!(out.len(), 1);
     }
 }
