@@ -5,10 +5,111 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
+/// Windows Job-Object support: xray is placed in a job with
+/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so that if the PandaNet process
+/// itself is terminated (Task Manager kill, crash, logoff), Windows
+/// kills xray.exe too — no orphan cores, no ports held forever.
+#[cfg(windows)]
+mod job {
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_ops: u64,
+        write_ops: u64,
+        other_ops: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct ExtendedLimitInformation {
+        basic: BasicLimitInformation,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(
+            attrs: *mut core::ffi::c_void,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn SetInformationJobObject(
+            job: *mut core::ffi::c_void,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(
+            job: *mut core::ffi::c_void,
+            process: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(obj: *mut core::ffi::c_void) -> i32;
+    }
+
+    /// Create a kill-on-close job and put `pid`'s process into it.
+    /// Returns the job handle as an isize (Send+Sync), best-effort:
+    /// `None` when the OS refuses (older systems, nested jobs) — in
+    /// that case we simply fall back to explicit kill.
+    pub fn assign_kill_on_close(process: std::os::windows::io::RawHandle) -> Option<isize> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: ExtendedLimitInformation = std::mem::zeroed();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &mut info as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<ExtendedLimitInformation>() as u32,
+            ) == 0
+                || AssignProcessToJobObject(job, process) == 0
+            {
+                CloseHandle(job);
+                return None;
+            }
+            Some(job as isize)
+        }
+    }
+
+    pub fn close(handle: isize) {
+        unsafe {
+            CloseHandle(handle as *mut core::ffi::c_void);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct XrayHandle {
     child: Mutex<Child>,
     pub pid: u32,
+    /// Kill-on-close job object handle (Windows) keeping xray tied to
+    /// our lifetime. `None` on non-Windows or when creation failed.
+    #[cfg(windows)]
+    job: Option<isize>,
 }
 
 impl XrayHandle {
@@ -35,6 +136,12 @@ impl XrayHandle {
 impl Drop for XrayHandle {
     fn drop(&mut self) {
         self.kill();
+        // closing the job kills any straggler (Windows) — also the
+        // safety net if kill() above raced
+        #[cfg(windows)]
+        if let Some(h) = self.job.take() {
+            job::close(h);
+        }
     }
 }
 
@@ -75,9 +182,19 @@ pub fn spawn_xray(
 
     let child = cmd.spawn()?;
     let pid = child.id();
+
+    // tie xray to our lifetime (Windows): if PandaNet dies, xray dies
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        job::assign_kill_on_close(child.as_raw_handle())
+    };
+
     Ok(XrayHandle {
         child: Mutex::new(child),
         pid,
+        #[cfg(windows)]
+        job,
     })
 }
 
@@ -141,6 +258,15 @@ pub fn find_xray(explicit: Option<&Path>, exe_dir: Option<&Path>, data_dir: Opti
         let p2 = dir.join(format!("xray-{}", std::env::consts::ARCH));
         if p2.is_file() {
             return Some(p2);
+        }
+        // tauri sidecar / CI portable naming: xray-x86_64-pc-windows-msvc.exe
+        let p3 = dir.join(format!(
+            "xray-{}-pc-windows-msvc{}",
+            std::env::consts::ARCH,
+            std::env::consts::EXE_SUFFIX
+        ));
+        if p3.is_file() {
+            return Some(p3);
         }
     }
     if let Some(dir) = data_dir {

@@ -1223,6 +1223,32 @@ pub fn run() {
                 }
             }
 
+            // -----------------------------------------------------------------
+            // Self-healing (v1.2.1): if a previous session (or another VPN
+            // client) died while the system proxy pointed at a localhost
+            // port that nothing is listening on any more, the whole
+            // machine's internet is ERR_CONNECTION_REFUSED. Detect and
+            // clear that stale proxy right at launch — before anything
+            // else happens.
+            // -----------------------------------------------------------------
+            let h0 = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                match pandanet_core::sysproxy::stale_local_proxy() {
+                    Some(stale) => {
+                        let cleared = sysproxy::clear().is_ok();
+                        if cleared {
+                            notify(
+                                &h0,
+                                &format!(
+                                    "Self-heal: cleared a stale system proxy ({stale}) left by an unclean shutdown — internet restored."
+                                ),
+                            );
+                        }
+                    }
+                    None => {}
+                }
+            });
+
             // auto-connect on launch
             let h = handle.clone();
             tauri::async_runtime::spawn(async move {

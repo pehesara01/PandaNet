@@ -82,10 +82,36 @@ mod imp {
         notify_wininet();
         Ok(())
     }
+
+    /// Current registry proxy server string ("" when proxy disabled).
+    pub fn current_server() -> String {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key = hkcu
+            .open_subkey_with_flags(INTERNET_SETTINGS, KEY_QUERY_VALUE)
+            .ok();
+        match key {
+            Some(k) => k
+                .get_value::<String, _>("ProxyServer")
+                .unwrap_or_default(),
+            None => String::new(),
+        }
+    }
+
+    /// True when the registry proxy is currently enabled.
+    pub fn is_enabled() -> bool {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key = hkcu
+            .open_subkey_with_flags(INTERNET_SETTINGS, KEY_QUERY_VALUE)
+            .ok();
+        match key {
+            Some(k) => k.get_value::<u32, _>("ProxyEnable").unwrap_or(0) == 1,
+            None => false,
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use imp::{backup, clear, restore, set, ProxyBackup};
+pub use imp::{backup, clear, current_server, is_enabled, restore, set, ProxyBackup};
 
 #[cfg(not(windows))]
 mod imp {
@@ -133,3 +159,157 @@ mod imp {
 
 #[cfg(not(windows))]
 pub use imp::{backup, clear, restore, set, ProxyBackup};
+
+// ---------------------------------------------------------------------
+// Stale-proxy detection (cross-platform pure logic, registry access on
+// Windows). A "stale" proxy is one that points at THIS machine
+// (127.x / localhost) while nothing is actually listening on that port
+// any more — the classic "VPN crashed, now the whole internet is
+// ERR_CONNECTION_REFUSED" state.
+// ---------------------------------------------------------------------
+
+/// Parse a WinINET `ProxyServer` value into `(host, port)`.
+/// Handles both `host:port` and the per-protocol
+/// `http=host:port;https=host:port;...` form (first entry wins).
+pub fn parse_proxy_server(server: &str) -> Option<(String, u16)> {
+    let first = server
+        .split(';')
+        .map(str::trim)
+        .find(|s| !s.is_empty())?;
+    // strip a possible "http=" prefix
+    let entry = match first.split_once('=') {
+        Some((proto, rest)) if !proto.is_empty() && !rest.is_empty() => rest,
+        _ => first,
+    };
+    // IPv6 [::1]:port form
+    if let Some(close) = entry.rfind(']') {
+        let host = &entry[1..close];
+        let port = entry.get(close + 1..)?.strip_prefix(':')?;
+        return Some((host.to_string(), port.parse().ok()?));
+    }
+    let (host, port) = entry.rsplit_once(':')?;
+    if host.is_empty() || port.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+/// True for loopback addresses Windows treats as "this machine".
+pub fn is_local_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "localhost"
+        || h == "::1"
+        || h == "[::1]"
+        || h == "127.0.0.1"
+        || h.starts_with("127.")
+}
+
+/// True when something accepts TCP connections on host:port.
+pub fn port_is_listening(host: &str, port: u16) -> bool {
+    let addr = if host.trim().eq_ignore_ascii_case("localhost") {
+        std::net::IpAddr::from([127, 0, 0, 1])
+    } else {
+        match host.trim().parse::<std::net::IpAddr>() {
+            Ok(ip) => ip,
+            Err(_) => return false,
+        }
+    };
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::new(addr, port),
+        std::time::Duration::from_millis(400),
+    )
+    .is_ok()
+}
+
+/// Detect a stale local proxy: enabled, pointing at this machine, and
+/// nothing listening there. Returns the stale `host:port` string so the
+/// caller can report it. `None` = proxy is fine / disabled / remote.
+pub fn stale_local_proxy() -> Option<String> {
+    #[cfg(windows)]
+    {
+        if !imp::is_enabled() {
+            return None;
+        }
+        let server = imp::current_server();
+        let (host, port) = parse_proxy_server(&server)?;
+        if !is_local_host(&host) {
+            return None; // user's own remote/corporate proxy — do not touch
+        }
+        if port_is_listening(&host, port) {
+            return None; // a local proxy is actually serving (ours or another app)
+        }
+        Some(format!("{}:{}", host, port))
+    }
+    #[cfg(not(windows))]
+    {
+        None // gsettings environments: nothing reliable to detect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_simple_host_port() {
+        assert_eq!(
+            parse_proxy_server("127.0.0.1:10809"),
+            Some(("127.0.0.1".into(), 10809))
+        );
+        assert_eq!(
+            parse_proxy_server("localhost:8080"),
+            Some(("localhost".into(), 8080))
+        );
+    }
+
+    #[test]
+    fn parses_per_protocol_form() {
+        assert_eq!(
+            parse_proxy_server("http=127.0.0.1:10809;https=127.0.0.1:10809;ftp=..."),
+            Some(("127.0.0.1".into(), 10809))
+        );
+    }
+
+    #[test]
+    fn parses_ipv6_form() {
+        assert_eq!(
+            parse_proxy_server("[::1]:10809"),
+            Some(("::1".into(), 10809))
+        );
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert_eq!(parse_proxy_server(""), None);
+        assert_eq!(parse_proxy_server("noport"), None);
+        assert_eq!(parse_proxy_server("host:notanumber"), None);
+    }
+
+    #[test]
+    fn local_host_detection() {
+        assert!(is_local_host("localhost"));
+        assert!(is_local_host("LOCALHOST"));
+        assert!(is_local_host("127.0.0.1"));
+        assert!(is_local_host("127.1.2.3"));
+        assert!(is_local_host("::1"));
+        assert!(!is_local_host("192.168.1.1"));
+        assert!(!is_local_host("proxy.corp.example.com"));
+    }
+
+    #[test]
+    fn port_liveness_real_listener() {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().unwrap().port();
+        assert!(port_is_listening("127.0.0.1", port));
+        // something that is definitely not listening: high random port
+        assert!(!port_is_listening("127.0.0.1", 1));
+    }
+
+    #[test]
+    fn stale_detection_never_panics() {
+        // On non-Windows this is always None; on Windows it must not
+        // panic regardless of registry state.
+        let _ = stale_local_proxy();
+    }
+}
