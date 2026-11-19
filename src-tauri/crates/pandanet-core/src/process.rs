@@ -218,6 +218,82 @@ pub fn xray_version(xray_path: &Path) -> std::io::Result<String> {
     Ok(ver)
 }
 
+/// Spawn `sing-box run -c <config>` (VPN/TUN layer). Same lifecycle
+/// guarantees as xray: log file, no console window, kill-on-close job.
+pub fn spawn_singbox(
+    bin_path: &Path,
+    config_path: &Path,
+    log_path: &Path,
+) -> std::io::Result<XrayHandle> {
+    spawn_tracked(bin_path, &["run", "-c"], config_path, log_path)
+}
+
+/// Run `<bin> <pre-args> <config>` with stdout+stderr → log file and the
+/// child tied to our lifetime (Windows job object).
+fn spawn_tracked(
+    bin_path: &Path,
+    pre_args: &[&str],
+    config_path: &Path,
+    log_path: &Path,
+) -> std::io::Result<XrayHandle> {
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log_path)?;
+
+    let mut cmd = Command::new(bin_path);
+    cmd.args(pre_args)
+        .arg(config_path)
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .stdin(Stdio::null());
+    no_window(&mut cmd);
+
+    let child = cmd.spawn()?;
+    let pid = child.id();
+
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        job::assign_kill_on_close(child.as_raw_handle())
+    };
+
+    Ok(XrayHandle {
+        child: Mutex::new(child),
+        pid,
+        #[cfg(windows)]
+        job,
+    })
+}
+
+/// Locate the sing-box binary (VPN layer): explicit override, then the
+/// app's `tun/` data dir, then next to the app binary (portable layout).
+pub fn find_singbox(explicit: Option<&Path>, exe_dir: Option<&Path>, data_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    let names = if cfg!(windows) {
+        ["sing-box.exe", "sing-box"]
+    } else {
+        ["sing-box", "sing-box.exe"]
+    };
+    for dir in [data_dir, exe_dir].into_iter().flatten() {
+        for name in names {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 /// Last N lines of the xray log — used for friendly error messages.
 pub fn log_tail(log_path: &Path, lines: usize) -> String {
     let txt = std::fs::read_to_string(log_path).unwrap_or_default();

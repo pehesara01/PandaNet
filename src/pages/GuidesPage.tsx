@@ -49,6 +49,14 @@ const FAQ = [
     a: "Fixed in v1.3 — modern Xray cores removed the old \"allow insecure\" option, so self-signed or SNI-fronted servers (the classic free-net setup) failed strict verification. PandaNet now probes your server on connect: valid certificates stay strictly verified, and self-signed ones are automatically pinned so they connect exactly like NetMod.",
   },
   {
+    q: "Ping doesn't work / other apps bypass the tunnel — how do I fix it?",
+    a: "Switch to VPN Mode on the Connect page (v1.4). Proxy mode only affects browsers and proxy-aware apps — ping (ICMP) never goes through a proxy in ANY client. VPN Mode creates a real system-wide tunnel (wintun adapter + sing-box), so every app, UDP, and even ping replies go through the tunnel, exactly like NetMod. It needs Administrator (Windows asks once) and a one-time ~85 MB engine download.",
+  },
+  {
+    q: "Why does VPN Mode ask for Administrator?",
+    a: "Creating a virtual network adapter and changing the system's routing table requires elevated privileges on Windows — the same reason real VPN clients ask. PandaNet restarts itself with your permission; if you decline, it falls back to Proxy mode automatically and nothing changes.",
+  },
+  {
     q: "How do I use the whole screen?",
     a: "PandaNet opens maximized. Double-click the title bar (or use the maximize button) to switch between maximized and windowed — fullscreen mode is disabled to keep the app frame consistent.",
   },

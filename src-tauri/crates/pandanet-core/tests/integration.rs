@@ -626,3 +626,90 @@ fn urltest_module_e2e() {
     server.kill();
     println!("URLTEST MODULE E2E PASSED");
 }
+
+// ---------------------------------------------------------------------
+// v1.4 VPN (TUN) layer: the generated sing-box config must pass the
+// REAL `sing-box check` validation. This is the exact config the app
+// writes on every VPN-mode connect (server IPs excluded so the tunnel
+// never routes its own uplink into itself).
+// ---------------------------------------------------------------------
+
+fn find_singbox() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("PANDANET_SBOX_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let candidates = [
+        "/home/z/my-project/work/dl/sing-box-1.14.4-linux-amd64/sing-box",
+        "/usr/local/bin/sing-box",
+        "/usr/bin/sing-box",
+        "sing-box",
+    ];
+    for c in candidates {
+        if let Ok(out) = Command::new(c).arg("version").output() {
+            if out.status.success() {
+                return Some(PathBuf::from(c));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn singbox_tun_config_passes_real_validation() {
+    let Some(sbox) = find_singbox() else {
+        eprintln!("SKIP: no sing-box binary found (set PANDANET_SBOX_BIN)");
+        return;
+    };
+
+    // the user's real server shape: IP host (104.64.213.182) → excluded
+    let ips = pandanet_core::tunmode::resolve_server_ips("104.64.213.182");
+    assert_eq!(ips.len(), 1, "IP host resolves to itself");
+
+    for (strict, name) in [(true, "strict"), (false, "non-strict")] {
+        let conf = pandanet_core::tunmode::build_singbox_config(
+            &ips,
+            10808,
+            &pandanet_core::tunmode::TunOpts { strict_route: strict, ..Default::default() },
+        );
+        let dir = temp_dir(&format!("sbox-{name}"));
+        let path = dir.join("sing-box.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&conf).unwrap()).unwrap();
+
+        let out = Command::new(&sbox)
+            .args(["check", "-c"])
+            .arg(&path)
+            .output()
+            .expect("run sing-box check");
+        assert!(
+            out.status.success(),
+            "sing-box check failed for {name} config:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    println!("SING-BOX TUN CONFIG VALIDATION PASSED (real sing-box check)");
+}
+
+#[test]
+fn singbox_tun_config_domain_host_resolves_for_exclusion() {
+    // A DOMAIN server host (some free-net configs use them) must resolve
+    // to IPs before the TUN routes appear; those IPs are excluded. We
+    // can't assert on a specific domain from CI safely, but localhost
+    // always resolves — proving the resolution path itself works.
+    let ips = pandanet_core::tunmode::resolve_server_ips("localhost");
+    assert!(!ips.is_empty(), "localhost must resolve for route exclusion");
+
+    let conf = pandanet_core::tunmode::build_singbox_config(
+        &ips,
+        10808,
+        &pandanet_core::tunmode::TunOpts::default(),
+    );
+    let excludes = conf["inbounds"][0]["route_exclude_address"].as_array().unwrap();
+    assert!(!excludes.is_empty(), "resolved IPs land in the exclusion list");
+    for e in excludes {
+        let s = e.as_str().unwrap();
+        assert!(s.ends_with("/32") || s.ends_with("/128"), "CIDR form: {s}");
+    }
+}

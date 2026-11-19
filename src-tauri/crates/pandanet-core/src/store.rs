@@ -80,6 +80,16 @@ pub struct Settings {
     /// Desktop notifications for connect/disconnect/errors.
     #[serde(default = "d_true")]
     pub notifications: bool,
+    // ---- v1.4 VPN (TUN) mode ----
+    /// System-wide VPN mode (wintun TUN + sing-box). When true the app
+    /// routes ALL traffic (any app, UDP, ping replies) through the
+    /// tunnel instead of only setting the system proxy.
+    #[serde(default)]
+    pub vpn_mode: bool,
+    /// strict_route for the TUN layer (blocks Windows multihomed DNS
+    /// leaks; can break rare setups like VirtualBox host networks).
+    #[serde(default = "d_true")]
+    pub strict_route: bool,
 }
 
 impl Default for Settings {
@@ -109,6 +119,8 @@ impl Default for Settings {
             test_url: d_test_url(),
             auto_reconnect: true,
             notifications: true,
+            vpn_mode: false,
+            strict_route: true,
         }
     }
 }

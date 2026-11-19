@@ -1,14 +1,15 @@
-import { ArrowDownToLine, ArrowUpFromLine, Activity, Clock, ChevronRight, Server } from "lucide-react";
+import { ArrowDownToLine, ArrowUpFromLine, Activity, Clock, ChevronRight, Server, ShieldCheck } from "lucide-react";
 import PowerButton from "../components/PowerButton";
 import Sparkline from "../components/Sparkline";
 import AnimatedNumber from "../components/AnimatedNumber";
+import ModeSwitch from "../components/ModeSwitch";
 import { ProtocolBadge } from "../components/Badges";
 import { useApp } from "../state/AppContext";
 import { fmtBytes, fmtDuration, fmtSpeed } from "../lib/format";
 import type { PageId } from "../App";
 
 export default function ConnectPage({ onNav }: { onNav: (p: PageId) => void }) {
-  const { status, stats, configs, speedHistory } = useApp();
+  const { status, stats, configs, speedHistory, settings, tunActive, elevated } = useApp();
   const st = status.status;
   const selected = configs.find((c) => c.id === status.configId) ?? null;
 
@@ -29,18 +30,39 @@ export default function ConnectPage({ onNav }: { onNav: (p: PageId) => void }) {
         <div className={`status-pill ${st}`}>
           <span className="status-dot" />
           {statusLabel}
+          {tunActive && st === "connected" && (
+            <span className="vpn-chip" title="System-wide VPN — every app is tunneled">
+              <ShieldCheck size={11} />
+              VPN
+            </span>
+          )}
+          {elevated && (
+            <span className="admin-chip" title="Running as Administrator (VPN mode requirement)">
+              ADMIN
+            </span>
+          )}
           {st === "connected" && status.publicIp && <span style={{ color: "var(--faint)" }}>· {status.publicIp}</span>}
         </div>
+
+        <ModeSwitch />
 
         <PowerButton />
 
         <div className="power-hint">
           {st === "connected" ? (
-            <>
-              Secure tunnel active <span className="hint-dot" />
-            </>
+            tunActive ? (
+              <>
+                System-wide VPN active <span className="hint-dot" /> every app is tunneled
+              </>
+            ) : (
+              <>
+                Secure tunnel active <span className="hint-dot" /> proxy mode
+              </>
+            )
           ) : st === "connecting" ? (
-            "Starting core · verifying real traffic…"
+            settings.vpnMode
+              ? "Starting core · raising the system-wide VPN…"
+              : "Starting core · verifying real traffic…"
           ) : st === "reconnecting" ? (
             "Tunnel dropped — bringing it back…"
           ) : st === "disconnecting" ? (

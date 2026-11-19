@@ -61,6 +61,9 @@ export class MockBackend implements Backend {
   };
   private configs: ServerConfig[] = seedConfigs();
   private settings: AppSettings = { ...DEFAULT_SETTINGS };
+  private elevated = false;
+  private tunInstalled = false;
+  private tunSubs = new Set<(p: CoreProgress) => void>();
   private subscriptions: SubscriptionInfo[] = [];
   private usage: UsageData = {
     totalDown: 24.7 * 1024 ** 3,
@@ -123,7 +126,10 @@ export class MockBackend implements Backend {
       uptimeMs: this.stats.uptimeMs,
       core: await this.coreStatus(),
       settings: { ...this.settings },
-      appVersion: "1.1.0",
+      appVersion: "1.4.0",
+      elevated: this.elevated,
+      tunInstalled: this.tunInstalled,
+      tunActive: this.settings.vpnMode && this.status.status === "connected",
     };
   }
 
@@ -294,6 +300,27 @@ export class MockBackend implements Backend {
     this.settings.launchAtStartup = enabled;
   }
 
+  // v1.4 VPN (TUN) layer (mock)
+  async tunStatus(): Promise<boolean> {
+    return this.tunInstalled;
+  }
+  async tunDownload(): Promise<void> {
+    const total = 86_000_000;
+    let received = 0;
+    this.tunSubs.forEach((cb) => cb({ stage: "downloading", received: 0, total, message: null }));
+    while (received < total) {
+      await sleep(100);
+      received = Math.min(total, received + 5_500_000 + Math.random() * 6_000_000);
+      this.tunSubs.forEach((cb) => cb({ stage: "downloading", received, total, message: null }));
+    }
+    this.tunInstalled = true;
+    this.tunSubs.forEach((cb) => cb({ stage: "done", received, total, message: null }));
+  }
+  async elevateApp(): Promise<void> {
+    // mock: pretend the user approved UAC and we restarted elevated
+    this.elevated = true;
+  }
+
   async onStatus(cb: (info: StatusInfo) => void): Promise<Unlisten> {
     this.statusSubs.add(cb);
     return () => this.statusSubs.delete(cb);
@@ -305,6 +332,10 @@ export class MockBackend implements Backend {
   async onCoreProgress(cb: (p: CoreProgress) => void): Promise<Unlisten> {
     this.coreSubs.add(cb);
     return () => this.coreSubs.delete(cb);
+  }
+  async onTunProgress(cb: (p: CoreProgress) => void): Promise<Unlisten> {
+    this.tunSubs.add(cb);
+    return () => this.tunSubs.delete(cb);
   }
 }
 

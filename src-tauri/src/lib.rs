@@ -15,11 +15,12 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 use pandanet_core::link::{parse_links, ServerConfig};
-use pandanet_core::process::{find_xray, spawn_xray, xray_version, XrayHandle};
+use pandanet_core::process::{find_singbox, find_xray, spawn_singbox, spawn_xray, xray_version, XrayHandle};
 use pandanet_core::stats::StatsPoller;
 use pandanet_core::store::{Settings, Subscription, UsageEntry};
 use pandanet_core::sub;
 use pandanet_core::sysproxy::{self, ProxyBackup};
+use pandanet_core::tunmode;
 use pandanet_core::urltest;
 use pandanet_core::{dl, ipinfo, latency};
 use pandanet_core::{AppStore, ProxyTarget};
@@ -27,6 +28,10 @@ use pandanet_core::xrayconf::{build_config, BuildOpts, CorePorts, FragmentOpts, 
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_AUTO_RECONNECTS: u32 = 5;
+/// Sentinel error strings the frontend reacts to (elevation / first-time
+/// VPN layer download flows).
+const ERR_NEEDS_ADMIN: &str = "VPN_MODE_NEEDS_ADMIN";
+const ERR_TUN_NOT_INSTALLED: &str = "TUN_LAYER_NOT_INSTALLED";
 
 static TRAY_IDLE: &[u8] = include_bytes!("../icons/tray-idle.png");
 static TRAY_ACTIVE: &[u8] = include_bytes!("../icons/tray-active.png");
@@ -73,6 +78,12 @@ pub struct StateSnapshot {
     pub core: CoreInfo,
     pub settings: Settings,
     pub app_version: String,
+    /// Process runs elevated (VPN mode requirement).
+    pub elevated: bool,
+    /// sing-box + wintun present in the app data dir.
+    pub tun_installed: bool,
+    /// The TUN layer is up (system-wide VPN active).
+    pub tun_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +109,8 @@ pub struct UsageDto {
 
 pub struct TunnelState {
     pub handle: Option<Arc<XrayHandle>>,
+    /// sing-box (VPN/TUN layer) process — present only in VPN mode.
+    pub tun_handle: Option<Arc<XrayHandle>>,
     pub poller_stop: Arc<AtomicBool>,
     pub connected_at: Option<u64>,
     pub session_down: u64,
@@ -117,6 +130,7 @@ impl Default for TunnelState {
     fn default() -> Self {
         Self {
             handle: None,
+            tun_handle: None,
             poller_stop: Arc::new(AtomicBool::new(false)),
             connected_at: None,
             session_down: 0,
@@ -186,6 +200,92 @@ fn resolve_xray(app: &AppHandle) -> Option<PathBuf> {
         exe_dir().as_deref(),
         Some(dd.join("core").as_path()),
     )
+}
+
+/// The VPN (TUN) layer lives in <data>/tun: sing-box.exe + wintun.dll.
+fn tun_dir(app: &AppHandle) -> PathBuf {
+    data_dir(app).join("tun")
+}
+
+fn resolve_singbox(app: &AppHandle) -> Option<PathBuf> {
+    let explicit = std::env::var_os("PANDANET_SBOX_BIN").map(PathBuf::from);
+    find_singbox(
+        explicit.as_deref(),
+        exe_dir().as_deref(),
+        Some(tun_dir(app).as_path()),
+    )
+}
+
+/// sing-box AND the wintun driver are both present.
+fn tun_layer_ready(app: &AppHandle) -> bool {
+    if resolve_singbox(app).is_none() {
+        return false;
+    }
+    if cfg!(windows) {
+        let in_data = tun_dir(app).join("wintun.dll").is_file();
+        let next_to_exe = exe_dir().map(|d| d.join("wintun.dll").is_file()).unwrap_or(false);
+        return in_data || next_to_exe;
+    }
+    true
+}
+
+// ---------------------------------------------------------------------
+// Elevation (VPN mode needs Administrator to create the wintun adapter)
+// ---------------------------------------------------------------------
+
+/// Token elevation check without extra crates — raw Win32 like the job
+/// object code in pandanet-core. Non-Windows: always "elevated".
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    use core::ffi::c_void;
+    #[repr(C)]
+    struct TokenElevation {
+        token_elevated: i32,
+    }
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process: *mut c_void,
+            desired_access: u32,
+            token: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            info_len: u32,
+            returned_len: *mut u32,
+        ) -> i32;
+        fn CloseHandle(obj: *mut c_void) -> i32;
+    }
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev = TokenElevation { token_elevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            &mut elev as *mut _ as *mut c_void,
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elev.token_elevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn is_elevated() -> bool {
+    true
 }
 
 fn opts_of(s: &Settings) -> BuildOpts {
@@ -332,12 +432,16 @@ fn settings_of(app: &AppHandle) -> Settings {
     app.state::<AppState>().store.lock().unwrap().settings.clone()
 }
 
-/// Tear down the tunnel: kill xray, restore system proxy, persist usage.
+/// Tear down the tunnel: kill the TUN layer first (routes revert to the
+/// physical adapter), then xray, then restore system proxy, persist usage.
 async fn disconnect_flow(app: AppHandle, set_status: bool) {
     let state = app.state::<AppState>();
     {
         let mut t = state.tunnel.lock().await;
         t.poller_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = t.tun_handle.take() {
+            h.kill();
+        }
         if let Some(h) = t.handle.take() {
             h.kill();
         }
@@ -379,18 +483,26 @@ async fn disconnect_flow(app: AppHandle, set_status: bool) {
 #[tauri::command]
 async fn get_state(app: AppHandle) -> Result<StateSnapshot, String> {
     let state = app.state::<AppState>();
-    let (status, active, uptime) = {
+    let (status, active, uptime, tun_active) = {
         let t = state.tunnel.lock().await;
         let connected = t.connected_at.is_some();
+        let tun_up = t
+            .tun_handle
+            .as_ref()
+            .map(|h| h.is_alive())
+            .unwrap_or(false);
         (
             if connected { "connected" } else { "disconnected" },
             t.active_config.as_ref().map(|c| c.id.clone()),
             t.connected_at
                 .map(|c| now_ms().saturating_sub(c))
                 .unwrap_or(0),
+            tun_up && connected,
         )
     };
     let settings = state.store.lock().unwrap().settings.clone();
+    let elevated = is_elevated();
+    let tun_installed = tun_layer_ready(&app);
     drop(state);
     Ok(StateSnapshot {
         status,
@@ -399,6 +511,9 @@ async fn get_state(app: AppHandle) -> Result<StateSnapshot, String> {
         core: core_info(&app).await,
         settings,
         app_version: APP_VERSION.to_string(),
+        elevated,
+        tun_installed,
+        tun_active,
     })
 }
 
@@ -428,6 +543,15 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
     };
     let cfg =
         cfg.ok_or_else(|| "No config selected — add one in Configs first".to_string())?;
+
+    // VPN mode gate: creating the wintun adapter needs Administrator.
+    // Early exit (before any process spawns) so the frontend can offer
+    // the elevation restart cleanly.
+    let vpn_mode = settings.vpn_mode;
+    if vpn_mode && !is_elevated() {
+        emit_status(&app, "disconnected").await;
+        return Err(ERR_NEEDS_ADMIN.into());
+    }
 
     // resolve xray binary
     let xray_path = resolve_xray(&app).ok_or_else(|| {
@@ -509,9 +633,84 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
         }
     };
 
-    // system proxy (only after the tunnel is verified)
+    // system proxy (only after the tunnel is verified) — OR, in VPN mode,
+    // raise the system-wide TUN layer (wintun + sing-box) instead.
     let mut backup = None;
-    if settings.set_system_proxy {
+    let mut tun_started = false;
+    let mut tun_spawned: Option<XrayHandle> = None;
+    if vpn_mode {
+        let sbox = resolve_singbox(&app).ok_or_else(|| ERR_TUN_NOT_INSTALLED.to_string())?;
+        let sbox_dir = tun_dir(&app);
+        let tun_conf_path = sbox_dir.join("sing-box.json");
+        let tun_log = log_dir.join("sing-box.log");
+        let strict = settings.strict_route;
+        let socks_port = settings.socks_port;
+        let host = cfg.host.clone();
+        let tun_handle = tauri::async_runtime::spawn_blocking({
+            let sbox = sbox.clone();
+            let tcp = tun_conf_path.clone();
+            let tl = tun_log.clone();
+            move || -> Result<XrayHandle, String> {
+                // resolve the server BEFORE the TUN routes exist and keep
+                // its IPs out of the TUN (loop guard)
+                let ips = tunmode::resolve_server_ips(&host);
+                let conf = tunmode::build_singbox_config(
+                    &ips,
+                    socks_port,
+                    &tunmode::TunOpts { strict_route: strict, ..Default::default() },
+                );
+                let bytes = serde_json::to_vec_pretty(&conf)
+                    .map_err(|e| format!("config serialize: {}", e))?;
+                std::fs::write(&tcp, bytes).map_err(|e| format!("write config: {}", e))?;
+                spawn_singbox(&sbox, &tcp, &tl).map_err(|e| format!("{}", e))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("failed to start the VPN layer: {}", e))?;
+
+        // sing-box needs a moment to create the adapter + routes
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        if !tun_handle.is_alive() {
+            let tail = pandanet_core::process::log_tail(&tun_log, 8);
+            let mut t = state.tunnel.lock().await;
+            t.handle = Some(Arc::new(handle));
+            t.connected_at = None;
+            drop(t);
+            disconnect_flow(app.clone(), false).await;
+            let msg = format!(
+                "The VPN layer exited during startup — VPN mode needs Administrator and the wintun driver. {}",
+                tail
+            );
+            notify(&app, "Connection failed — VPN layer did not start.");
+            return Err(msg);
+        }
+
+        // REAL verification through the whole chain: a direct request now
+        // travels app → TUN → sing-box → Xray → server. If it passes, the
+        // system-wide VPN genuinely works.
+        match latency::url_test_direct(&test_url, Duration::from_secs(12)).await {
+            Ok(_ms) => {
+                tun_started = true;
+                tun_spawned = Some(tun_handle);
+            }
+            Err(e) => {
+                let tail = pandanet_core::process::log_tail(&tun_log, 8);
+                tun_handle.kill();
+                let mut t = state.tunnel.lock().await;
+                t.handle = Some(Arc::new(handle));
+                t.connected_at = None;
+                drop(t);
+                disconnect_flow(app.clone(), false).await;
+                let msg = format!(
+                    "VPN layer started but traffic did not pass through the TUN device. {} {}",
+                    e, tail
+                );
+                notify(&app, "Connection failed — TUN verification did not pass.");
+                return Err(msg);
+            }
+        }
+    } else if settings.set_system_proxy {
         backup = sysproxy::backup().ok();
         let _ = sysproxy::set("127.0.0.1", settings.http_port);
     }
@@ -519,6 +718,9 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
     let stop = {
         let mut t = state.tunnel.lock().await;
         t.handle = Some(Arc::new(handle));
+        if let Some(th) = tun_spawned {
+            t.tun_handle = Some(Arc::new(th));
+        }
         t.connected_at = Some(now_ms());
         t.session_down = 0;
         t.session_up = 0;
@@ -537,7 +739,12 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
     emit_status(&app, "connected").await;
     notify(
         &app,
-        &format!("Connected to {} · {} ms (real URL test)", cfg.name, ping_ms),
+        &format!(
+            "Connected to {} · {} ms ({})",
+            cfg.name,
+            ping_ms,
+            if tun_started { "VPN mode — all apps tunneled" } else { "real URL test" }
+        ),
     );
 
     // stats poller + watchdog task (standalone fn: keeps the async
@@ -1014,6 +1221,13 @@ fn set_settings(app: AppHandle, patch: serde_json::Value) -> Result<Settings, St
     if let Some(v) = patch.get("notifications").and_then(|v| v.as_bool()) {
         s.notifications = v;
     }
+    // v1.4 VPN (TUN) mode
+    if let Some(v) = patch.get("vpnMode").and_then(|v| v.as_bool()) {
+        s.vpn_mode = v;
+    }
+    if let Some(v) = patch.get("strictRoute").and_then(|v| v.as_bool()) {
+        s.strict_route = v;
+    }
 
     // ports must not collide
     if s.socks_port == s.http_port || s.socks_port == s.api_port || s.http_port == s.api_port {
@@ -1134,6 +1348,124 @@ fn open_logs(app: AppHandle) -> Result<(), String> {
     app.opener()
         .open_path(dir.to_string_lossy().to_string(), None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------
+// VPN (TUN) layer — status / download / elevation
+// ---------------------------------------------------------------------
+
+#[tauri::command]
+fn tun_status(app: AppHandle) -> Result<bool, String> {
+    Ok(tun_layer_ready(&app))
+}
+
+#[tauri::command]
+async fn tun_download(app: AppHandle) -> Result<(), String> {
+    // refuse while running (files are in use)
+    {
+        let state = app.state::<AppState>();
+        let t = state.tunnel.lock().await;
+        if t.connected_at.is_some() {
+            return Err("Disconnect before updating the VPN layer".into());
+        }
+    }
+    let dir = tun_dir(&app);
+    let platform = dl::CorePlatform::current();
+
+    let progress_app = app.clone();
+    let progress = move |received: u64, total: u64| {
+        emit(
+            &progress_app,
+            "pn://tun",
+            CoreProgress {
+                stage: "downloading",
+                received,
+                total,
+                message: None,
+            },
+        );
+    };
+    emit(
+        &app,
+        "pn://tun",
+        CoreProgress {
+            stage: "downloading",
+            received: 0,
+            total: 0,
+            message: None,
+        },
+    );
+
+    dl::download_tun_layer(&dir, platform, &progress).await?;
+
+    emit(
+        &app,
+        "pn://tun",
+        CoreProgress {
+            stage: "done",
+            received: 0,
+            total: 0,
+            message: None,
+        },
+    );
+    Ok(())
+}
+
+/// Restart PandaNet elevated (UAC) so VPN mode can create the wintun
+/// adapter. A hidden PowerShell helper waits for this instance to exit
+/// (freeing the single-instance lock), then launches `--elevated`. If the
+/// user declines the UAC prompt it relaunches normally with
+/// `--elevate-declined` and VPN mode is reverted.
+#[tauri::command]
+fn elevate_app(app: AppHandle) -> Result<(), String> {
+    let dir = data_dir(&app);
+    // intent flag: the elevated instance auto-connects once it is up
+    let _ = std::fs::write(
+        dir.join("elevate-intent.json"),
+        serde_json::json!({ "connect": true }).to_string(),
+    );
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let ps1 = dir.join("restart-elevated.ps1");
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+Start-Sleep -Milliseconds 1600
+try {{
+    Start-Process -FilePath '{}' -ArgumentList '--elevated' -Verb RunAs
+}} catch {{
+    Start-Process -FilePath '{}' -ArgumentList '--elevate-declined'
+}}
+"#,
+        exe.display(),
+        exe.display()
+    );
+    std::fs::write(&ps1, script).map_err(|e| e.to_string())?;
+
+    let ps = if cfg!(windows) {
+        PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+    } else {
+        PathBuf::from("powershell")
+    };
+    let mut cmd = std::process::Command::new(&ps);
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+        .arg(&ps1);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    cmd.spawn().map_err(|e| format!("failed to launch the elevation helper: {}", e))?;
+
+    // return to the frontend first, then exit so the new instance can run
+    // (the helper waits 1.6 s for exactly this)
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        app2.exit(0);
+    });
+    Ok(())
 }
 
 // ---------------------------------------------------------------------
@@ -1277,14 +1609,43 @@ pub fn run() {
                 }
             });
 
-            // auto-connect on launch
+            // -----------------------------------------------------------------
+            // VPN-mode relaunch intent (v1.4): `--elevated` = the user just
+            // approved the UAC prompt (or we were re-launched after it) —
+            // apply the pending auto-connect. `--elevate-declined` = UAC
+            // was cancelled — revert VPN mode and explain.
+            // -----------------------------------------------------------------
+            let args: Vec<String> = std::env::args().collect();
+            let mut intent_connect = false;
+            let intent_path = data_dir(app.handle()).join("elevate-intent.json");
+            if args.iter().any(|a| a == "--elevated") {
+                intent_connect = std::fs::read_to_string(&intent_path)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| v.get("connect").and_then(|c| c.as_bool()))
+                    .unwrap_or(false);
+                let _ = std::fs::remove_file(&intent_path);
+            } else if args.iter().any(|a| a == "--elevate-declined") {
+                let _ = std::fs::remove_file(&intent_path);
+                let state0 = app.state::<AppState>();
+                let mut store0 = state0.store.lock().unwrap();
+                if store0.settings.vpn_mode {
+                    store0.settings.vpn_mode = false;
+                    let _ = store0.save(&state0.store_path);
+                }
+                drop(store0);
+                drop(state0);
+                notify(app.handle(), "Administrator permission was declined — VPN Mode stays off (Proxy mode still works).");
+            }
+
+            // auto-connect on launch (setting, or the elevation intent)
             let h = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let (auto, has_cfg) = {
                     let state = h.state::<AppState>();
                     let store = state.store.lock().unwrap();
                     (
-                        store.settings.auto_connect,
+                        store.settings.auto_connect || intent_connect,
                         store.selected.is_some()
                             && store
                                 .configs
@@ -1338,17 +1699,23 @@ pub fn run() {
             core_status,
             core_download,
             open_logs,
+            tun_status,
+            tun_download,
+            elevate_app,
         ])
         .build(tauri::generate_context!())
         .expect("error while building PandaNet")
         .run(|app, event| {
             if let RunEvent::Exit = event {
                 // synchronous best-effort cleanup so we never leave the
-                // system proxy broken
+                // system proxy broken or the TUN adapter up
                 let state = app.state::<AppState>();
                 let tunnel = state.tunnel.try_lock();
                 if let Ok(mut t) = tunnel {
                     t.poller_stop.store(true, Ordering::SeqCst);
+                    if let Some(h) = t.tun_handle.take() {
+                        h.kill();
+                    }
                     if let Some(h) = t.handle.take() {
                         h.kill();
                     }

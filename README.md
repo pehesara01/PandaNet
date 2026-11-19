@@ -13,6 +13,7 @@ React + TypeScript frontend · Tauri 2 (Rust) backend · XTLS/Xray-core engine
 | | |
 |---|---|
 | 🔌 **One-tap connect** | Big glowing power button, animated connection states |
+| 🛰️ **VPN Mode (v1.4)** | **System-wide TUN tunneling** (wintun + sing-box) — every app, UDP and even `ping` replies go through the tunnel, exactly like NetMod · UAC self-elevation · server-IP loop guard · strict-route DNS-leak protection |
 | 🧬 **Official Xray core** | Bundled Xray-core (XTLS) — VLESS (XTLS-Vision, REALITY), Trojan, VMess, Shadowsocks · TCP / WS / gRPC |
 | 🔗 **Easy configs** | Paste `vless://` / `trojan://` / `vmess://` / `ss://` links or import a whole subscription URL |
 | 🛡️ **NetMod-parity TLS (v1.3)** | Auto certificate pinning — self-signed / SNI-fronted servers connect exactly like NetMod; valid certs stay strictly verified |
@@ -111,6 +112,15 @@ cargo test -p pandanet-core
 
 ## 📜 Changelog
 
+- **1.4.0** — **The true VPN release.** System-wide **VPN Mode (TUN)**: a wintun virtual adapter +
+  sing-box tunnel layer on top of the proven Xray engine (the same open-source stack v2rayN uses
+  for TUN). Every app — games, CMD tools, UDP, and ICMP ping replies (answered by the tunnel) —
+  now goes through the tunnel, not just proxy-aware browsers. One-time ~85 MB layer download
+  (hash-verified wintun.dll from the WireGuard project), UAC self-elevation with graceful
+  decline (falls back to Proxy mode), server-IP route exclusion so the tunnel never loops into
+  itself, strict-route DNS-leak protection (toggleable), Proxy ⇄ VPN mode switch on the Connect
+  page, VPN layer card in Settings. 53 tests total, including `sing-box check` validation of the
+  generated TUN config against the real binary.
 - **1.3.1** — **The "it just connects" release.** Wrapped-link import (links hard-wrapped over
   multiple lines by chat apps now join and import intact), fullscreen fully disabled (button
   removed, F11 blocked, window forced back to windowed), 46 tests total including a real-server

@@ -92,6 +92,17 @@ export class TauriBackend implements Backend {
     return unwrap(enabled ? enable() : disable());
   }
 
+  // v1.4 VPN (TUN) layer
+  tunStatus(): Promise<boolean> {
+    return unwrap(invoke<boolean>("tun_status"));
+  }
+  tunDownload(): Promise<void> {
+    return unwrap(invoke<void>("tun_download"));
+  }
+  elevateApp(): Promise<void> {
+    return unwrap(invoke<void>("elevate_app"));
+  }
+
   async onStatus(cb: (info: StatusInfo) => void): Promise<Unlisten> {
     const un: UnlistenFn = await listen<StatusInfo>("pn://status", (e) => cb(e.payload));
     return un;
@@ -102,6 +113,10 @@ export class TauriBackend implements Backend {
   }
   async onCoreProgress(cb: (p: CoreProgress) => void): Promise<Unlisten> {
     const un: UnlistenFn = await listen<CoreProgress>("pn://core", (e) => cb(e.payload));
+    return un;
+  }
+  async onTunProgress(cb: (p: CoreProgress) => void): Promise<Unlisten> {
+    const un: UnlistenFn = await listen<CoreProgress>("pn://tun", (e) => cb(e.payload));
     return un;
   }
 }

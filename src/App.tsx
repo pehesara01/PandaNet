@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, XCircle, Info, X, Minus, Square, Copy } from "lucide-react";
+import { CheckCircle2, XCircle, Info, X, Minus, Square, Copy, ShieldAlert, ShieldCheck, Globe } from "lucide-react";
 import Sidebar from "./components/Sidebar";
 import ConnectPage from "./pages/ConnectPage";
 import ConfigsPage from "./pages/ConfigsPage";
@@ -7,6 +7,7 @@ import UsagePage from "./pages/UsagePage";
 import StorePage from "./pages/StorePage";
 import GuidesPage from "./pages/GuidesPage";
 import SettingsPage from "./pages/SettingsPage";
+import Modal from "./components/Modal";
 import { AppProvider, useApp } from "./state/AppContext";
 
 export type PageId = "connect" | "configs" | "usage" | "store" | "guides" | "settings";
@@ -162,6 +163,48 @@ function Toasts() {
   );
 }
 
+/** Global prompt: shown when a connect attempt hit VPN mode without admin. */
+function ElevateModal() {
+  const { elevatePrompt, setElevatePrompt, enableVpnMode, disableVpnMode, tunInstalled } = useApp();
+  if (!elevatePrompt) return null;
+  return (
+    <Modal
+      title="Administrator access needed"
+      sub="VPN Mode creates a system-wide virtual network adapter"
+      onClose={() => setElevatePrompt(false)}
+    >
+      <div className="modal-body">
+        <div className="vpn-confirm-list">
+          <div className="vpn-confirm-row">
+            <ShieldAlert size={15} />
+            <span>
+              Windows requires Administrator rights to create the VPN adapter (wintun) and route all
+              traffic through it. PandaNet will restart itself with higher privileges and reconnect
+              automatically{tunInstalled ? "" : " after the one-time VPN layer download"}.
+            </span>
+          </div>
+          <div className="vpn-confirm-row">
+            <Globe size={15} />
+            <span>
+              Prefer not to? <b>Proxy mode</b> keeps working exactly as before — browsers and
+              proxy-aware apps only.
+            </span>
+          </div>
+        </div>
+        <div className="modal-actions">
+          <button className="btn btn-ghost" onClick={() => void disableVpnMode()}>
+            Use Proxy mode instead
+          </button>
+          <button className="btn btn-primary" onClick={() => void enableVpnMode()}>
+            <ShieldCheck size={15} />
+            Restart as Administrator
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 function Shell() {
   const [page, setPage] = useState<PageId>("connect");
 
@@ -193,6 +236,7 @@ function Shell() {
         </div>
       </div>
       <Toasts />
+      <ElevateModal />
     </>
   );
 }

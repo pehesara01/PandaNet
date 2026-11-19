@@ -1,45 +1,52 @@
-# PandaNet — v2 TUN Mode Roadmap
+# PandaNet — v2 TUN Mode Roadmap → ✅ SHIPPED in v1.4.0
 
-v1 ships SOCKS/HTTP local inbounds + Windows system proxy. Full system-wide **VPN (TUN) mode** — like NetMod's TUN — is the headline feature of v2. This document is the implementation plan.
+**Status: implemented.** VPN Mode (system-wide TUN) shipped in **v1.4.0** — with one
+architectural upgrade over the original plan: **sing-box is the TUN layer instead of
+tun2socks**, because tun2socks (xjasonlyu/gVisor) cannot answer ICMP — `ping` would
+still be dead, the user's number-one complaint. sing-box 1.13+ replies to ICMP echo
+requests natively (`reject` + `method: reply`), matching the NetMod experience.
 
-## How TUN mode works on Windows
+## What shipped in v1.4.0
 
 ```
-┌────────────┐   TUN device     ┌──────────────┐   SOCKS    ┌────────────┐
-│  Any app   │──► (wintun.sys) ─►│  tun2socks   │──►10808───►│  Xray core │──► Server
-└────────────┘   IP 10.10.0.2    └──────────────┘            └────────────┘
-                        ▲                          ▲
-                        │ default route → TUN      │ system proxy off
-                        └ DNS (127.10.0.1) ────────┘
+┌────────────┐   wintun TUN     ┌──────────────┐   SOCKS    ┌────────────┐
+│  Any app   │──► "PandaNet" ──►│   sing-box   │──►10808───►│  Xray core │──► VLESS+TLS
+└────────────┘   198.18.0.1/30  └──────────────┘            └────────────┘    (cert pinned)
+                        ▲                          ▲                           │
+                        │ auto_route + strict_route│ system proxy OFF in VPN   ▼
+                        └ DNS hijack (DoH via tunnel)                  vpn server (IP excluded
+                                                                    from the TUN — loop guard)
 ```
 
-1. **wintun driver** creates a virtual NIC (`PandaNet TUN`). Requires `wintun.dll` (bundled, signed by WireGuard project).
-2. **tun2socks** (single Go binary, e.g. [xjasonlyu/tun2socks](https://github.com/xjasonlyu/tun2socks) or sing-box) reads raw IP packets from the TUN device and forwards them to Xray's SOCKS inbound.
-3. **Routing**: add a wider default route (e.g. `0.0.0.0/1` + `128.0.0.0/1`) via the TUN NIC with a lower metric than the physical gateway — avoids touching the original default route (safe fallback).
-4. **DNS**: either (a) hijack UDP/53 inside tun2socks, or (b) ship a `mihomo/clash`-style fake-ip DNS. Recommended: option (a) + `--proxy-server` flag pointing at Xray SOCKS.
-5. **Cleanup on disconnect**: remove routes, close TUN, restore DNS.
+1. **wintun driver** (`wintun.dll`, official WireGuard build, SHA-256 pinned) — downloaded
+   on first VPN-mode enable into `<data>/tun/`, next to `sing-box.exe`.
+2. **sing-box** (v1.14.4, official SagerNet release) runs ONLY as the TUN→SOCKS adapter;
+   the Xray engine is untouched (same binary, same configs, same cert pinning). This is
+   the same architecture v2rayN uses for its TUN mode.
+3. **Routing**: `auto_route` + `strict_route` (DNS-leak protection, toggleable), with the
+   VPN server's IPs resolved BEFORE the routes exist and excluded via
+   `route_exclude_address` — the tunnel can never route its own uplink into itself.
+4. **DNS**: sing-box hijacks all port-53 traffic on the TUN and resolves via
+   DNS-over-HTTPS **through the tunnel** (remote resolution — the ISP never sees a
+   domain). Strategy: `ipv4_only`.
+5. **ICMP**: a route rule (`network: icmp → reject method: reply`) answers ping requests,
+   so `ping google.com` works in VPN mode.
+6. **Elevation**: `is_elevated()` via raw Win32 token check; enabling VPN mode restarts
+   the app through a hidden PowerShell helper (`--elevated`, UAC). Declining UAC relaunches
+   with `--elevate-declined`, reverts to Proxy mode and explains. Elevated relaunch
+   auto-connects via an intent flag.
+7. **Lifecycle**: sing-box runs in the same kill-on-close Job Object as xray (no orphans,
+   no stuck adapter); disconnect kills the TUN layer first so routes revert before the
+   proxy is restored. A real direct URL-test through the TUN verifies the whole chain
+   before "Connected" is shown.
+8. **Tests**: `tunmode` unit tests + integration tests that run the REAL `sing-box check`
+   against the exact generated config (strict and non-strict variants).
 
-## Implementation steps
+## Remaining ideas (future)
 
-| Step | Task | Notes |
-| --- | --- | --- |
-| 1 | Add `TUNService` mirroring `XrayService` | launches `tun2socks.exe --device "PandaNet TUN" --proxy socks5://127.0.0.1:10808` |
-| 2 | Bundle `wintun.dll` + download `tun2socks.exe` in `CoreDownloader` (asset: `tun2socks-windows-amd64.zip`) | same pattern as Xray core |
-| 3 | `RouteService` — admin-required route add/remove (`route add 0.0.0.0/1 ...`) | run via `requireAdministrator` manifest or elevated helper process |
-| 4 | App manifest switch: `requireAdministrator` when TUN enabled | Avalonia restarts itself elevated (`RunAs` via ShellExecute) |
-| 5 | UI: mode switcher (Proxy / VPN) in header + tray menu | VPN Mode ⇄ Proxy Mode |
-| 6 | Kill-switch: firewall WFP rule blocking non-TUN traffic while connected (optional) | v2.1 |
-| 7 | Tests: route table snapshot/restore, DNS leak test script | extend `tests/` |
-
-## Elevation strategy
-
-TUN needs admin. Two options:
-
-- **A (simple)**: whole app runs as admin when "VPN Mode" is on — `requestedExecutionLevel level="requireAdministrator"` in a second manifest build.
-- **B (nicer)**: app stays non-admin; TUN actions run through a tiny elevated helper (`PandaNet.TUNHelper.exe`) launched via UAC prompt only when connecting.
-
-Plan: start with A, move to B in v2.1.
-
-## Why not sing-box for everything?
-
-sing-box has native TUN + proxy protocols, but Xray stays the engine of choice for Reality/XTLS fidelity (and that's PandaNet's identity). tun2socks keeps Xray as-is and only adds the TUN layer — smaller change, same engine, NetMod-like behaviour.
+| Idea | Notes |
+| --- | --- |
+| Kill-switch (WFP firewall rule) | block non-TUN traffic while connected — v1.5 candidate |
+| Fake-IP DNS | slightly faster first connections than DoH round trips |
+| IPv6 TUN | current tunnel is v4-only (matches the free-net reality) |
+| Elevate only a helper process | keep the main app non-admin (v2.1 idea from the original plan) |

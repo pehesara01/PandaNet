@@ -14,6 +14,7 @@ pub mod stats;
 pub mod store;
 pub mod sub;
 pub mod sysproxy;
+pub mod tunmode;
 pub mod urltest;
 pub mod xrayconf;
 

@@ -40,7 +40,13 @@ export interface Backend {
   openUrl(url: string): Promise<void>;
   setAutostart(enabled: boolean): Promise<void>;
 
+  // v1.4 VPN (TUN) layer
+  tunStatus(): Promise<boolean>;
+  tunDownload(): Promise<void>;
+  elevateApp(): Promise<void>;
+
   onStatus(cb: (info: StatusInfo) => void): Promise<Unlisten>;
   onStats(cb: (stats: StatsInfo) => void): Promise<Unlisten>;
   onCoreProgress(cb: (p: CoreProgress) => void): Promise<Unlisten>;
+  onTunProgress(cb: (p: CoreProgress) => void): Promise<Unlisten>;
 }

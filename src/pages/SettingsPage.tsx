@@ -19,9 +19,25 @@ import { useApp } from "../state/AppContext";
 import type { CoreProgress } from "../lib/types";
 
 export default function SettingsPage() {
-  const { settings, saveSettings, core, coreDownload, openLogs, backend, toast } = useApp();
+  const {
+    settings,
+    saveSettings,
+    core,
+    coreDownload,
+    openLogs,
+    backend,
+    toast,
+    elevated,
+    tunInstalled,
+    tunActive,
+    vpnPhase,
+    tunProgress,
+    enableVpnMode,
+    disableVpnMode,
+  } = useApp();
   const [progress, setProgress] = useState<CoreProgress | null>(null);
   const [dlBusy, setDlBusy] = useState(false);
+  const [tunDlBusy, setTunDlBusy] = useState(false);
 
   useEffect(() => {
     if (backend.kind !== "tauri") return;
@@ -43,6 +59,16 @@ export default function SettingsPage() {
     await coreDownload();
     setDlBusy(false);
     setProgress(null);
+  };
+
+  const doTunDownload = async () => {
+    setTunDlBusy(true);
+    try {
+      await backend.tunDownload();
+    } catch (e) {
+      toast("err", `VPN layer: ${String((e as Error).message ?? e)}`);
+    }
+    setTunDlBusy(false);
   };
 
   const save = (patch: Parameters<typeof saveSettings>[0]) =>
@@ -117,6 +143,89 @@ export default function SettingsPage() {
             >
               <FolderOpen /> Logs
             </button>
+          </div>
+        </div>
+      </div>
+
+      {/* ---------- VPN Mode (TUN) ---------- */}
+      <div className="section-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <ShieldCheck size={15} /> VPN Mode <span className="dim" style={{ fontSize: 11, fontWeight: 500 }}>(system-wide TUN)</span>
+      </div>
+      <div className="settings-group glass">
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">
+              VPN mode
+              <span className={`latency-badge ${settings.vpnMode ? "good" : ""}`}>
+                {settings.vpnMode ? (tunActive ? "TUN active" : "on") : "off"}
+              </span>
+              {elevated && <span className="latency-badge">admin</span>}
+            </div>
+            <div className="setting-desc">
+              Tunnels <b>every app</b> — not just browsers — through a virtual network adapter
+              (wintun), exactly like NetMod. Games, CMD tools, UDP and <b>ping replies</b> all go
+              through the tunnel. Needs Administrator; PandaNet restarts itself elevated on first
+              enable. Proxy mode keeps working if you decline.
+            </div>
+          </div>
+          <div className="setting-control">
+            <Toggle
+              on={settings.vpnMode}
+              onChange={(v) => (v ? void enableVpnMode() : void disableVpnMode())}
+            />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">
+              VPN layer (sing-box + wintun)
+              <span className={`latency-badge ${tunInstalled ? "good" : "bad"}`}>
+                {tunInstalled ? "installed" : "not installed"}
+              </span>
+            </div>
+            <div className="setting-desc">
+              The system-wide tunneling engine (same open-source stack v2rayN uses for TUN mode) +
+              the official WireGuard wintun driver, hash-verified. One-time ~85 MB download, cached
+              forever after.
+            </div>
+            {tunProgress && tunProgress.stage === "downloading" && (
+              <>
+                <div className="progress">
+                  <div
+                    className="progress-fill"
+                    style={{
+                      width: `${tunProgress.total ? Math.min(100, (tunProgress.received / tunProgress.total) * 100) : 8}%`,
+                    }}
+                  />
+                </div>
+                <div className="progress-text">
+                  {tunProgress.total
+                    ? `${(tunProgress.received / 1048576).toFixed(1)} / ${(tunProgress.total / 1048576).toFixed(1)} MB`
+                    : "starting…"}
+                </div>
+              </>
+            )}
+          </div>
+          <div className="setting-control">
+            <button className="btn btn-ghost btn-sm" onClick={doTunDownload} disabled={tunDlBusy || tunInstalled}>
+              {tunDlBusy || vpnPhase === "downloading" ? <span className="spin" /> : <Download />}
+              {tunInstalled ? "Installed" : "Download VPN layer"}
+            </button>
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Strict routing</div>
+            <div className="setting-desc">
+              Blocks Windows “multihomed DNS” leaks so no plain-text query ever reaches the ISP.
+              Disable only if rare setups (e.g. VirtualBox host networks) misbehave while the VPN is up.
+            </div>
+          </div>
+          <div className="setting-control">
+            <Toggle
+              on={settings.strictRoute}
+              onChange={(v) => void save({ strictRoute: v })}
+            />
           </div>
         </div>
       </div>

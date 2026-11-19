@@ -2160,3 +2160,167 @@ html {
     scroll-behavior: auto !important;
   }
 }
+
+/* =====================================================================
+   v1.4 — VPN (TUN) mode: mode switch, chips, elevation modal
+   ===================================================================== */
+
+.mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, 0.04);
+  margin-top: 14px;
+  position: relative;
+}
+
+.mode-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 18px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--faint);
+  font: 600 12px/1 var(--sans);
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: color 0.2s ease, background 0.25s ease, box-shadow 0.25s ease, transform 0.15s ease;
+}
+
+.mode-opt:not(:disabled):hover {
+  color: var(--text);
+  transform: translateY(-1px);
+}
+
+.mode-opt.active {
+  color: #fff;
+  background: linear-gradient(135deg, rgba(96, 165, 250, 0.25), rgba(37, 99, 235, 0.35));
+  box-shadow: inset 0 0 0 1px rgba(147, 197, 253, 0.35), 0 4px 18px -6px rgba(37, 99, 235, 0.55);
+}
+
+.mode-opt:disabled {
+  cursor: default;
+  opacity: 0.75;
+}
+
+.mode-opt.active:disabled {
+  opacity: 1;
+}
+
+.mode-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: rgba(37, 99, 235, 0.08);
+  color: #93c5fd;
+  font: 500 11px/1.3 var(--sans);
+  animation: fade-in 0.25s ease;
+}
+
+.mode-bar {
+  position: relative;
+  width: 120px;
+  height: 4px;
+  border-radius: 4px;
+  background: rgba(147, 197, 253, 0.15);
+  overflow: hidden;
+}
+
+.mode-bar-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #60a5fa, #2563eb);
+  transition: width 0.3s ease;
+}
+
+.vpn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 2.5px 8px;
+  border-radius: 999px;
+  font: 700 9.5px/1 var(--sans);
+  letter-spacing: 0.08em;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(110, 231, 183, 0.35);
+  text-shadow: 0 0 12px rgba(110, 231, 183, 0.5);
+}
+
+.admin-chip {
+  margin-left: 6px;
+  padding: 2.5px 7px;
+  border-radius: 999px;
+  font: 700 9px/1 var(--sans);
+  letter-spacing: 0.1em;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.3);
+}
+
+.modal-body {
+  padding: 4px 2px 2px;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.vpn-confirm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 6px 0 2px;
+}
+
+.vpn-confirm-row {
+  display: flex;
+  gap: 11px;
+  align-items: flex-start;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  font: 400 12.5px/1.55 var(--sans);
+  animation: fade-in 0.3s ease;
+}
+
+.vpn-confirm-row svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: #60a5fa;
+}
+
+.vpn-confirm-row.ok svg {
+  color: #34d399;
+}
+
+.vpn-confirm-row .dim,
+.dim {
+  color: var(--faint);
+}
+
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+.spin-slow {
+  animation: spin-rot 1.6s linear infinite;
+}

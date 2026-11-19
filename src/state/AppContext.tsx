@@ -14,13 +14,15 @@ import { TauriBackend } from "../lib/tauri-backend";
 import type {
   AppSettings,
   CoreInfo,
+  CoreProgress,
   ServerConfig,
   StatsInfo,
   StatusInfo,
   SubscriptionInfo,
   UsageData,
+  VpnPhase,
 } from "../lib/types";
-import { DEFAULT_SETTINGS } from "../lib/types";
+import { DEFAULT_SETTINGS, TUN_LAYER_NOT_INSTALLED, VPN_MODE_NEEDS_ADMIN } from "../lib/types";
 
 export type ToastKind = "ok" | "err" | "info";
 export interface Toast {
@@ -50,6 +52,17 @@ interface AppCtx {
   testing: Record<string, boolean>;
   toast: (kind: ToastKind, text: string) => void;
   dismissToast: (id: number) => void;
+  // v1.4 VPN (TUN) mode
+  elevated: boolean;
+  tunInstalled: boolean;
+  tunActive: boolean;
+  vpnPhase: VpnPhase;
+  tunProgress: CoreProgress | null;
+  elevatePrompt: boolean;
+  setElevatePrompt: (v: boolean) => void;
+  enableVpnMode: () => Promise<void>;
+  disableVpnMode: () => Promise<void>;
+  refreshTun: () => Promise<void>;
   connect: () => Promise<void>;
   disconnect: () => Promise<void>;
   toggle: () => void;
@@ -103,9 +116,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [core, setCore] = useState<CoreInfo>({ installed: false, path: null, version: null, platform: "" });
   const [subscriptions, setSubscriptions] = useState<SubscriptionInfo[]>([]);
   const [speedHistory, setSpeedHistory] = useState<SpeedPoint[]>(() => Array.from({ length: HISTORY_LEN }, () => ({ down: 0, up: 0 })));
-  const [appVersion, setAppVersion] = useState("1.1.0");
+  const [appVersion, setAppVersion] = useState("1.4.0");
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [testing, setTesting] = useState<Record<string, boolean>>({});
+  // v1.4 VPN (TUN) mode
+  const [elevated, setElevated] = useState(false);
+  const [tunInstalled, setTunInstalled] = useState(false);
+  const [tunActiveState, setTunActiveState] = useState(false);
+  const [vpnPhase, setVpnPhase] = useState<VpnPhase>("idle");
+  const [tunProgress, setTunProgress] = useState<CoreProgress | null>(null);
+  const [elevatePrompt, setElevatePrompt] = useState(false);
 
   const toast = useCallback((kind: ToastKind, text: string) => {
     const id = Date.now() + Math.random();
@@ -127,6 +147,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setSettings(snap.settings);
         setCore(snap.core);
         setAppVersion(snap.appVersion);
+        setElevated(snap.elevated);
+        setTunInstalled(snap.tunInstalled);
+        setTunActiveState(snap.tunActive);
         const cfgs = await backend.getConfigs();
         if (!alive) return;
         setConfigs(cfgs);
@@ -164,6 +187,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
           toast("err", `Core download failed: ${p.message ?? "unknown error"}`);
         }
       }),
+      backend.onTunProgress((p) => {
+        setTunProgress(p);
+        if (p.stage === "done") {
+          setTunInstalled(true);
+          toast("ok", "VPN layer ready");
+        } else if (p.stage === "error") {
+          toast("err", `VPN layer download failed: ${p.message ?? "unknown error"}`);
+        }
+      }),
     ];
     return () => {
       unsubs.forEach((u) => u.then((f) => f()).catch(() => {}));
@@ -174,9 +206,92 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
       await backend.connect();
     } catch (e) {
-      toast("err", String((e as Error).message ?? e));
+      const msg = String((e as Error).message ?? e);
+      if (msg.includes(VPN_MODE_NEEDS_ADMIN)) {
+        // VPN mode needs the app to restart elevated — offer it
+        setElevatePrompt(true);
+      } else if (msg.includes(TUN_LAYER_NOT_INSTALLED)) {
+        // first VPN-mode connect: fetch the layer once, then retry
+        try {
+          setVpnPhase("downloading");
+          toast("info", "Downloading the VPN layer (one-time, ~85 MB)…");
+          await backend.tunDownload();
+          setTunInstalled(true);
+          setVpnPhase("idle");
+          toast("ok", "VPN layer ready — connecting…");
+          await backend.connect();
+        } catch (e2) {
+          setVpnPhase("idle");
+          toast("err", `VPN layer: ${String((e2 as Error).message ?? e2)}`);
+        }
+      } else {
+        toast("err", msg);
+      }
     }
   }, [backend, toast]);
+
+  // Full VPN-mode enable flow (after the user confirms the modal):
+  // disconnect → persist vpnMode → one-time layer download → UAC restart
+  // (or direct connect when already elevated).
+  const enableVpnMode = useCallback(async () => {
+    setElevatePrompt(false);
+    try {
+      setVpnPhase("switching");
+      if (status.status !== "disconnected") {
+        await backend.disconnect();
+        setUsage(await backend.getUsage());
+      }
+      const next = await backend.setSettings({ vpnMode: true });
+      setSettings(next);
+      const installed = await backend.tunStatus();
+      if (!installed) {
+        setVpnPhase("downloading");
+        toast("info", "Downloading the VPN layer (one-time, ~85 MB)…");
+        await backend.tunDownload();
+        setTunInstalled(true);
+        toast("ok", "VPN layer ready");
+      }
+      const snap = await backend.getState();
+      setElevated(snap.elevated);
+      if (!snap.elevated) {
+        setVpnPhase("elevating");
+        toast("info", "Accept the Windows prompt to enable VPN mode…");
+        await backend.elevateApp(); // app restarts elevated + auto-connects
+        return;
+      }
+      setVpnPhase("idle");
+      await connect();
+    } catch (e) {
+      setVpnPhase("idle");
+      toast("err", String((e as Error).message ?? e));
+    }
+  }, [backend, toast, status.status, connect]);
+
+  const disableVpnMode = useCallback(async () => {
+    try {
+      setVpnPhase("switching");
+      const wasConnected = status.status !== "disconnected";
+      if (wasConnected) {
+        await backend.disconnect();
+        setUsage(await backend.getUsage());
+      }
+      const next = await backend.setSettings({ vpnMode: false });
+      setSettings(next);
+      setVpnPhase("idle");
+      toast("ok", "Switched to Proxy mode");
+      if (wasConnected) await connect();
+    } catch (e) {
+      setVpnPhase("idle");
+      toast("err", String((e as Error).message ?? e));
+    }
+  }, [backend, toast, status.status, connect]);
+
+  const refreshTun = useCallback(async () => {
+    const snap = await backend.getState();
+    setElevated(snap.elevated);
+    setTunInstalled(snap.tunInstalled);
+    setTunActiveState(snap.tunActive);
+  }, [backend]);
 
   const disconnect = useCallback(async () => {
     try {
@@ -332,6 +447,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [backend]);
 
   const selectedId = status.configId;
+  // derived: the TUN is meaningfully "active" only while connected in VPN mode
+  const tunActive = tunActiveState || (settings.vpnMode && status.status === "connected");
 
   const value = useMemo<AppCtx>(
     () => ({
@@ -350,6 +467,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       testing,
       toast,
       dismissToast,
+      elevated,
+      tunInstalled,
+      tunActive,
+      vpnPhase,
+      tunProgress,
+      elevatePrompt,
+      setElevatePrompt,
+      enableVpnMode,
+      disableVpnMode,
+      refreshTun,
       connect,
       disconnect,
       toggle,
@@ -383,6 +510,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
       testing,
       toast,
       dismissToast,
+      elevated,
+      tunInstalled,
+      tunActive,
+      vpnPhase,
+      tunProgress,
+      elevatePrompt,
+      enableVpnMode,
+      disableVpnMode,
+      refreshTun,
       connect,
       disconnect,
       toggle,

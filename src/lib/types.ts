@@ -57,6 +57,9 @@ export interface AppSettings {
   testUrl: string;
   autoReconnect: boolean;
   notifications: boolean;
+  // v1.4 VPN (TUN) mode
+  vpnMode: boolean;
+  strictRoute: boolean;
 }
 
 export interface SubscriptionInfo {
@@ -97,6 +100,9 @@ export interface StateSnapshot {
   core: CoreInfo;
   settings: AppSettings;
   appVersion: string;
+  elevated: boolean;
+  tunInstalled: boolean;
+  tunActive: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -124,7 +130,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
   testUrl: "https://www.gstatic.com/generate_204",
   autoReconnect: true,
   notifications: true,
+  vpnMode: false,
+  strictRoute: true,
 };
+
+export type VpnPhase = "idle" | "downloading" | "elevating" | "switching";
+
+export const VPN_MODE_NEEDS_ADMIN = "VPN_MODE_NEEDS_ADMIN";
+export const TUN_LAYER_NOT_INSTALLED = "TUN_LAYER_NOT_INSTALLED";
 
 export const PROTOCOL_LABELS: Record<Protocol, string> = {
   vless: "VLESS",
