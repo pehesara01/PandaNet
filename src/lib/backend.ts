@@ -1,0 +1,42 @@
+import type {
+  AppSettings,
+  CoreInfo,
+  CoreProgress,
+  ServerConfig,
+  StateSnapshot,
+  StatsInfo,
+  StatusInfo,
+  UsageData,
+} from "./types";
+
+export type Unlisten = () => void;
+
+export interface Backend {
+  kind: "tauri" | "mock";
+
+  getState(): Promise<StateSnapshot>;
+  connect(): Promise<void>;
+  disconnect(): Promise<void>;
+
+  getConfigs(): Promise<ServerConfig[]>;
+  addLinks(text: string): Promise<number>;
+  addSubscription(url: string): Promise<number>;
+  removeConfig(id: string): Promise<void>;
+  selectConfig(id: string): Promise<void>;
+  testLatency(id: string): Promise<number>;
+
+  getPublicIp(): Promise<string | null>;
+  getSettings(): Promise<AppSettings>;
+  setSettings(patch: Partial<AppSettings>): Promise<AppSettings>;
+  getUsage(): Promise<UsageData>;
+
+  coreStatus(): Promise<CoreInfo>;
+  coreDownload(): Promise<void>;
+  openLogs(): Promise<void>;
+  openUrl(url: string): Promise<void>;
+  setAutostart(enabled: boolean): Promise<void>;
+
+  onStatus(cb: (info: StatusInfo) => void): Promise<Unlisten>;
+  onStats(cb: (stats: StatsInfo) => void): Promise<Unlisten>;
+  onCoreProgress(cb: (p: CoreProgress) => void): Promise<Unlisten>;
+}

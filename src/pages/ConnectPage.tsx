@@ -1,0 +1,132 @@
+import { ArrowDownToLine, ArrowUpFromLine, Activity, Clock, ChevronRight, Server } from "lucide-react";
+import PowerButton from "../components/PowerButton";
+import Sparkline from "../components/Sparkline";
+import { ProtocolBadge } from "../components/Badges";
+import { useApp } from "../state/AppContext";
+import { fmtBytes, fmtDuration, fmtSpeed } from "../lib/format";
+import type { PageId } from "../App";
+
+export default function ConnectPage({ onNav }: { onNav: (p: PageId) => void }) {
+  const { status, stats, configs, speedHistory } = useApp();
+  const st = status.status;
+  const selected = configs.find((c) => c.id === status.configId) ?? null;
+
+  const statusLabel =
+    st === "connected" ? "Connected" : st === "connecting" ? "Connecting…" : st === "disconnecting" ? "Disconnecting…" : "Not connected";
+
+  return (
+    <div className="page">
+      <div className="connect-wrap">
+        <div className={`status-pill ${st}`}>
+          <span className="status-dot" />
+          {statusLabel}
+          {st === "connected" && status.publicIp && <span style={{ color: "var(--faint)" }}>· {status.publicIp}</span>}
+        </div>
+
+        <PowerButton />
+
+        <div className="power-hint">
+          {st === "connected" ? (
+            <>
+              Secure tunnel active <span className="hint-dot" />
+            </>
+          ) : st === "connecting" ? (
+            "Establishing secure tunnel…"
+          ) : st === "disconnecting" ? (
+            "Closing tunnel…"
+          ) : (
+            "Tap to connect"
+          )}
+        </div>
+
+        {selected ? (
+          <button className="config-chip" onClick={() => onNav("configs")} title="Choose another config">
+            <span className="config-chip-icon">
+              <Server />
+            </span>
+            <span style={{ textAlign: "left" }}>
+              <div className="config-chip-name">{selected.name}</div>
+              <div className="config-chip-host">
+                {selected.host}:{selected.port}
+              </div>
+            </span>
+            <ProtocolBadge protocol={selected.protocol} />
+            <ChevronRight size={16} className="chev" />
+          </button>
+        ) : (
+          <button className="config-chip" onClick={() => onNav("configs")}>
+            <span className="config-chip-icon">
+              <Server />
+            </span>
+            <span style={{ textAlign: "left" }}>
+              <div className="config-chip-name">No config selected</div>
+              <div className="config-chip-host">Add a config to get started</div>
+            </span>
+            <ChevronRight size={16} className="chev" />
+          </button>
+        )}
+
+        <div className="stats-grid">
+          <div className="stat-card glass">
+            <div className="stat-icon down">
+              <ArrowDownToLine />
+            </div>
+            <div>
+              <div className="stat-value">{fmtSpeed(stats.downBps)}</div>
+              <div className="stat-label">Download</div>
+            </div>
+          </div>
+          <div className="stat-card glass">
+            <div className="stat-icon up">
+              <ArrowUpFromLine />
+            </div>
+            <div>
+              <div className="stat-value">{fmtSpeed(stats.upBps)}</div>
+              <div className="stat-label">Upload</div>
+            </div>
+          </div>
+          <div className="stat-card glass">
+            <div className="stat-icon ping">
+              <Activity />
+            </div>
+            <div>
+              <div className="stat-value">{status.pingMs !== null ? `${Math.round(status.pingMs)} ms` : "-- ms"}</div>
+              <div className="stat-label">Ping</div>
+            </div>
+          </div>
+          <div className="stat-card glass">
+            <div className="stat-icon time">
+              <Clock />
+            </div>
+            <div>
+              <div className="stat-value">{stats.uptimeMs ? fmtDuration(stats.uptimeMs) : "--:--:--"}</div>
+              <div className="stat-label">Uptime</div>
+            </div>
+          </div>
+        </div>
+
+        <div className="traffic-card glass">
+          <div className="traffic-head">
+            <div className="traffic-title">Live traffic</div>
+            <div className="traffic-legend">
+              <span>
+                <span className="leg-dot down" /> Down {fmtSpeed(stats.downBps)}
+              </span>
+              <span>
+                <span className="leg-dot up" /> Up {fmtSpeed(stats.upBps)}
+              </span>
+            </div>
+          </div>
+          <Sparkline history={speedHistory} height={150} />
+          {st !== "connected" && (
+            <div className="traffic-empty">Connect to see live traffic</div>
+          )}
+          <div style={{ display: "flex", justifyContent: "space-between", marginTop: 10, fontSize: 11, color: "var(--faint)" }}>
+            <span>Session total ↓ {fmtBytes(stats.totalDown)}</span>
+            <span>Session total ↑ {fmtBytes(stats.totalUp)}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

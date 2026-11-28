@@ -1,0 +1,98 @@
+import { ChevronDown } from "lucide-react";
+
+const STEPS = [
+  {
+    title: "Add your config",
+    text: (
+      <>
+        Open <b>Configs → Add config</b> and paste the <code>vless://</code> or <code>trojan://</code> link your provider gave you — or
+        import a whole subscription URL. PandaNet parses everything for you (TCP, WS, gRPC, TLS, REALITY, XTLS-Vision).
+      </>
+    ),
+  },
+  {
+    title: "Hit the power button",
+    text: (
+      <>
+        Press the big button on the <b>Connect</b> page. PandaNet starts its <b>mihomo</b> engine, sets your system proxy automatically and
+        builds a fast encrypted tunnel. Watch live speed, ping and uptime while you browse.
+      </>
+    ),
+  },
+  {
+    title: "Everything routes through the tunnel",
+    text: (
+      <>
+        While connected, your browsers and apps route through the local proxy on <code>127.0.0.1:7897</code> (system proxy is set for you).
+        Terminals can also use SOCKS5 on <code>127.0.0.1:10808</code> or HTTP on <code>127.0.0.1:10809</code>. LAN addresses stay direct so
+        printing and file sharing keep working. Want <i>everything</i> tunnelled? Enable <b>Full VPN mode (TUN)</b> in Settings.
+      </>
+    ),
+  },
+  {
+    title: "Close with confidence",
+    text: (
+      <>
+        Closing the window keeps PandaNet in the system tray so your tunnel stays alive. Use the tray icon or the power button to
+        disconnect. All your data stays on your device.
+      </>
+    ),
+  },
+];
+
+const FAQ = [
+  {
+    q: "Which protocols does PandaNet support?",
+    a: "Anything the mihomo engine supports on the client side: VLESS (incl. XTLS-Vision and REALITY), Trojan, VMess, Shadowsocks, Hysteria2, TUIC and more — over TCP, WebSocket and gRPC transports with optional TLS.",
+  },
+  {
+    q: "The connection failed. What should I check?",
+    a: "First check that your config link is still valid with your provider. Then open Settings → Logs to see the engine log. Common causes: expired UUID/password, server under maintenance, or antivirus blocking the engine executable.",
+  },
+  {
+    q: "Does it slow down my internet?",
+    a: "All proxies add one hop, but PandaNet servers are tuned for minimal overhead — typically well under 5% on healthy routes. Use the built-in latency test on the Configs page to pick the fastest node.",
+  },
+  {
+    q: "Is my data logged?",
+    a: "No. PandaNet only stores your config list, settings and traffic counters locally on this device. Nothing is sent anywhere except to the servers you connect to.",
+  },
+  {
+    q: "How do I get more servers?",
+    a: "Visit the Store page and grab a PandaNet plan, then paste the new links (or your subscription URL) into Configs.",
+  },
+];
+
+export default function GuidesPage() {
+  return (
+    <div className="page">
+      <div className="page-header">
+        <div>
+          <div className="page-title">Guides</div>
+          <div className="page-sub">Get connected in under a minute</div>
+        </div>
+      </div>
+
+      {STEPS.map((s, i) => (
+        <div className="guide-step glass" key={s.title}>
+          <div className="guide-num">{i + 1}</div>
+          <div>
+            <div className="guide-title">{s.title}</div>
+            <div className="guide-text">{s.text}</div>
+          </div>
+        </div>
+      ))}
+
+      <div className="section-title">FAQ</div>
+      {FAQ.map((f) => (
+        <details className="faq glass" key={f.q}>
+          <summary>
+            {f.q}
+            <ChevronDown />
+          </summary>
+          <div className="faq-body">{f.a}</div>
+        </details>
+      ))}
+    </div>
+  );
+}
