@@ -5,6 +5,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import type { Backend, Unlisten } from "./backend";
 import type {
   AppSettings,
+  LatencyResult,
   CoreInfo,
   CoreProgress,
   ServerConfig,
@@ -101,6 +102,14 @@ export class TauriBackend implements Backend {
   }
   elevateApp(): Promise<void> {
     return unwrap(invoke<void>("elevate_app"));
+  }
+
+  // v2.0.1 server testing + diagnostics
+  testLatencyAll(): Promise<LatencyResult[]> {
+    return unwrap(invoke<LatencyResult[]>("test_latency_all"));
+  }
+  exportDiagnostics(): Promise<string> {
+    return unwrap(invoke<string>("export_diagnostics"));
   }
 
   async onStatus(cb: (info: StatusInfo) => void): Promise<Unlisten> {

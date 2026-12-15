@@ -24,6 +24,15 @@ fn d_frag_interval() -> String {
 fn d_test_url() -> String {
     "https://www.gstatic.com/generate_204".into()
 }
+fn d_dns_ip() -> String {
+    "1.1.1.1".into()
+}
+fn d_dns_mode() -> String {
+    // "doh": DNS-over-HTTPS through the tunnel (default, no ISP leak)
+    // "local": plain UDP DNS direct — for servers that only relay
+    //          port-443 traffic and drop the DoH endpoint
+    "doh".into()
+}
 fn d_routing_mode() -> String {
     "rule".into()
 }
@@ -74,6 +83,12 @@ pub struct Settings {
     /// Endpoint used for real URL latency tests.
     #[serde(default = "d_test_url")]
     pub test_url: String,
+    /// v2.0.1: hard-fail the connection when no URL passes through the
+    /// tunnel. When false (default), the app connects with an explicit
+    /// "unverified" warning instead — restricted-routing free-net
+    /// servers stay usable, and the UI always shows the real state.
+    #[serde(default)]
+    pub strict_verify: bool,
     /// Re-connect automatically if the core dies.
     #[serde(default = "d_true")]
     pub auto_reconnect: bool,
@@ -90,6 +105,14 @@ pub struct Settings {
     /// leaks; can break rare setups like VirtualBox host networks).
     #[serde(default = "d_true")]
     pub strict_route: bool,
+    // ---- v2.0.1 VPN DNS ----
+    /// TUN-mode DNS endpoint (DoH server or plain-DNS resolver IP).
+    #[serde(default = "d_dns_ip")]
+    pub dns_ip: String,
+    /// "doh" = DoH through the tunnel (default) | "local" = plain UDP
+    /// DNS direct (fallback for SNI-restricted servers).
+    #[serde(default = "d_dns_mode")]
+    pub dns_mode: String,
 }
 
 impl Default for Settings {
@@ -117,10 +140,13 @@ impl Default for Settings {
             fragment_interval: d_frag_interval(),
             protect_dns: true,
             test_url: d_test_url(),
+            strict_verify: false,
             auto_reconnect: true,
             notifications: true,
             vpn_mode: false,
             strict_route: true,
+            dns_ip: d_dns_ip(),
+            dns_mode: d_dns_mode(),
         }
     }
 }

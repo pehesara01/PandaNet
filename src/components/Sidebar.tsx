@@ -1,14 +1,16 @@
-import { Zap, BookOpen, Settings as SettingsIcon, Store, BarChart3, ListChecks, ShieldCheck } from "lucide-react";
+import { Zap, BookOpen, Settings as SettingsIcon, Store, BarChart3, ListChecks, ShieldCheck, Gauge, Info } from "lucide-react";
 import { useApp } from "../state/AppContext";
 import type { PageId } from "../App";
 
 const NAV: { id: PageId; label: string; icon: typeof Zap }[] = [
   { id: "connect", label: "Connect", icon: Zap },
   { id: "configs", label: "Configs", icon: ListChecks },
+  { id: "testing", label: "Testing", icon: Gauge },
   { id: "usage", label: "Usage", icon: BarChart3 },
   { id: "store", label: "Store", icon: Store },
   { id: "guides", label: "Guides", icon: BookOpen },
   { id: "settings", label: "Settings", icon: SettingsIcon },
+  { id: "about", label: "About", icon: Info },
 ];
 
 export default function Sidebar({ page, onNav }: { page: PageId; onNav: (p: PageId) => void }) {

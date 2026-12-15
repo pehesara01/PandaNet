@@ -642,7 +642,7 @@ fn find_singbox() -> Option<PathBuf> {
         }
     }
     let candidates = [
-        "/home/z/my-project/work/dl/sing-box-1.14.4-linux-amd64/sing-box",
+        "/home/z/my-project/work/engines/sing-box",
         "/usr/local/bin/sing-box",
         "/usr/bin/sing-box",
         "sing-box",
@@ -689,7 +689,26 @@ fn singbox_tun_config_passes_real_validation() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    println!("SING-BOX TUN CONFIG VALIDATION PASSED (real sing-box check)");
+    // v2.0.1: the restricted-server DNS fallback must also validate
+    let conf = pandanet_core::tunmode::build_singbox_config(
+        &ips,
+        10808,
+        &pandanet_core::tunmode::TunOpts {
+            dns_mode: "local".into(),
+            dns_ip: "8.8.8.8".into(),
+            ..Default::default()
+        },
+    );
+    let dir = temp_dir("sbox-localdns");
+    let path = dir.join("sing-box.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&conf).unwrap()).unwrap();
+    let out = Command::new(&sbox).args(["check", "-c"]).arg(&path).output().expect("run sing-box check");
+    assert!(
+        out.status.success(),
+        "sing-box check failed for local-dns config:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    println!("SING-BOX TUN CONFIG VALIDATION PASSED (real sing-box check, doh + local dns)");
 }
 
 #[test]
@@ -712,4 +731,82 @@ fn singbox_tun_config_domain_host_resolves_for_exclusion() {
         let s = e.as_str().unwrap();
         assert!(s.ends_with("/32") || s.ends_with("/128"), "CIDR form: {s}");
     }
+}
+
+// ---------------------------------------------------------------------
+// v2.0.1: the tunnel-verification ladder
+// ---------------------------------------------------------------------
+
+#[test]
+fn verification_ladder_passes_on_real_tunnel() {
+    let Some(xray) = find_xray() else {
+        eprintln!("SKIP: no xray binary found");
+        return;
+    };
+    // a DIRECT outbound (freedom) behaves like a working tunnel: the
+    // SOCKS handshake must pass AND a URL test through it must pass
+    // (network sandbox dependent; socks part is offline-provable).
+    let dir = temp_dir("ladder");
+    let conf = dir.join("client.json");
+    std::fs::write(
+        &conf,
+        serde_json::to_vec(&build_config(
+            &ProxyTarget::Direct,
+            CorePorts { socks: 21808, http: 21809, api: 21549 },
+            BuildOpts { with_stats: false, ..Default::default() },
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let h = spawn_xray(&xray, &conf, &dir.join("xray.log")).expect("spawn xray");
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(h.is_alive(), "xray stays up");
+
+    // 1) raw SOCKS5 handshake: offline-provable, engine serving
+    let hs = tokio::runtime::Runtime::new().unwrap();
+    hs.block_on(async {
+        let r = latency::socks_handshake(21808, Duration::from_secs(3)).await;
+        assert!(r.is_ok(), "socks handshake on a live engine: {:?}", r.err());
+
+        // 2) dead port must NOT handshake
+        let dead = latency::socks_handshake(1, Duration::from_millis(700)).await;
+        assert!(dead.is_err(), "nothing listens on port 1");
+
+        // 3) full ladder on the live direct tunnel
+        let out = latency::verify_tunnel(
+            "https://www.gstatic.com/generate_204",
+            None,
+            21808,
+            Duration::from_secs(8),
+        )
+        .await;
+        assert!(out.socks_alive, "ladder sees the SOCKS inbound alive");
+        // url_verified depends on sandbox egress; both outcomes are valid
+        // as long as socks_alive is true and the fields are consistent
+        if out.url_verified {
+            assert!(out.latency_ms.is_some());
+            assert!(out.via.is_some());
+        } else {
+            assert!(out.latency_ms.is_none());
+        }
+    });
+    h.kill();
+}
+
+#[test]
+fn verification_ladder_rejects_dead_engine() {
+    // nothing on this port: every part of the ladder must fail
+    let hs = tokio::runtime::Runtime::new().unwrap();
+    hs.block_on(async {
+        let out = latency::verify_tunnel(
+            "https://www.gstatic.com/generate_204",
+            None,
+            21899,
+            Duration::from_millis(1500),
+        )
+        .await;
+        assert!(!out.url_verified, "no engine -> no URL verification");
+        assert!(!out.socks_alive, "no engine -> no SOCKS handshake");
+        assert!(!out.verified(), "VerifyOutcome::verified is false");
+    });
 }

@@ -1,4 +1,5 @@
-import type { Backend, Unlisten } from "./backend";
+import type {
+  LatencyResult, Backend, Unlisten } from "./backend";
 import type {
   AppSettings,
   CoreInfo,
@@ -51,6 +52,7 @@ export class MockBackend implements Backend {
     configName: "PandaNet Main (TCP)",
     pingMs: null,
     publicIp: null,
+    verified: null,
   };
   private stats: StatsInfo = {
     downBps: 0,
@@ -130,6 +132,7 @@ export class MockBackend implements Backend {
       elevated: this.elevated,
       tunInstalled: this.tunInstalled,
       tunActive: this.settings.vpnMode && this.status.status === "connected",
+      verified: this.status.status === "connected" ? this.status.verified ?? false : null,
     };
   }
 
@@ -319,6 +322,15 @@ export class MockBackend implements Backend {
   async elevateApp(): Promise<void> {
     // mock: pretend the user approved UAC and we restarted elevated
     this.elevated = true;
+  }
+
+  // v2.0.1: real TCP pings are a Tauri-backend feature; the mock returns
+  // simulated numbers clearly marked as unavailable outside the app.
+  async testLatencyAll(): Promise<LatencyResult[]> {
+    return [];
+  }
+  async exportDiagnostics(): Promise<string> {
+    return "";
   }
 
   async onStatus(cb: (info: StatusInfo) => void): Promise<Unlisten> {

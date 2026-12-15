@@ -33,6 +33,11 @@ pub struct TunOpts {
     /// DNS-over-HTTPS endpoint used through the tunnel (ip, not domain —
     /// no bootstrap resolution needed).
     pub dns_ip: String,
+    /// "doh" (default): resolve via DoH through the tunnel — the ISP
+    /// never sees a query. "local": plain UDP DNS direct — for
+    /// SNI-restricted servers that drop non-443 traffic (metadata is
+    /// visible to the ISP; the tunnel itself still carries all app data).
+    pub dns_mode: String,
 }
 
 impl Default for TunOpts {
@@ -40,6 +45,7 @@ impl Default for TunOpts {
         Self {
             strict_route: true,
             dns_ip: "1.1.1.1".into(),
+            dns_mode: "doh".into(),
         }
     }
 }
@@ -102,18 +108,25 @@ pub fn build_singbox_config(
     });
     tun["strict_route"] = json!(opts.strict_route);
 
+    let local_dns = json!({ "type": "udp", "tag": "local-dns", "server": opts.dns_ip });
+    let doh_dns = json!({ "type": "https", "tag": "proxy-dns", "server": opts.dns_ip, "detour": "proxy" });
+    // NB: exactly one server per tag (sing-box rejects duplicates):
+    // "local" mode resolves direct; "doh" adds the tunneled resolver.
+    let (servers, resolver) = if opts.dns_mode == "local" {
+        // plain UDP DNS direct — restricted servers stay usable; the ISP
+        // sees queries but never the (still-encrypted) app traffic
+        (vec![local_dns.clone()], "local-dns")
+    } else {
+        // DoH through the tunnel + the plain bootstrap resolver the
+        // route block references (default_domain_resolver: local-dns)
+        (vec![doh_dns, local_dns], "proxy-dns")
+    };
+
     json!({
         "log": { "level": "warn", "timestamp": true },
         "dns": {
-            "servers": [
-                // app queries: DoH through the tunnel (remote resolution,
-                // ISP never sees the domain)
-                { "type": "https", "tag": "proxy-dns", "server": opts.dns_ip, "detour": "proxy" },
-                // bootstrap/fallback: plain DNS direct (only used to resolve
-                // outbound server domains — none in our topology)
-                { "type": "udp", "tag": "local-dns", "server": opts.dns_ip }
-            ],
-            "final": "proxy-dns",
+            "servers": servers,
+            "final": resolver,
             "strategy": "ipv4_only"
         },
         "inbounds": [tun],
@@ -185,6 +198,32 @@ mod tests {
     fn strict_route_can_be_disabled() {
         let cfg = build_singbox_config(&[], 10808, &TunOpts { strict_route: false, ..Default::default() });
         assert_eq!(cfg["inbounds"][0]["strict_route"], json!(false));
+    }
+
+    #[test]
+    fn local_dns_mode_resolves_direct() {
+        // v2.0.1: restricted servers drop the DoH endpoint — "local"
+        // mode must resolve via plain UDP direct and still hijack port 53.
+        let cfg = build_singbox_config(
+            &[],
+            10808,
+            &TunOpts { dns_mode: "local".into(), dns_ip: "8.8.8.8".into(), ..Default::default() },
+        );
+        assert_eq!(cfg["dns"]["final"], json!("local-dns"));
+        // exactly one server in local mode (duplicate tags are rejected)
+        assert_eq!(cfg["dns"]["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(cfg["dns"]["servers"][0]["type"], json!("udp"));
+        assert_eq!(cfg["dns"]["strategy"], json!("ipv4_only"));
+        // the hijack itself stays on: Windows still never leaks past the adapter
+        assert_eq!(cfg["inbounds"][0]["dns_mode"], json!("hijack"));
+    }
+
+    #[test]
+    fn doh_mode_default_shape() {
+        let cfg = build_singbox_config(&[], 10808, &TunOpts::default());
+        assert_eq!(cfg["dns"]["final"], json!("proxy-dns"));
+        assert_eq!(cfg["dns"]["servers"][0]["type"], json!("https"));
+        assert_eq!(cfg["dns"]["servers"][0]["detour"], json!("proxy"));
     }
 
     #[test]

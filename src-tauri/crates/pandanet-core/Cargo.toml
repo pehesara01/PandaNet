@@ -1,6 +1,6 @@
 [package]
 name = "pandanet-core"
-version = "1.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "PandaNet core engine: link parsing, Xray config generation, process management, stats, system proxy"
 

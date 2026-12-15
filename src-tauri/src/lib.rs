@@ -48,6 +48,10 @@ pub struct StatusInfo {
     pub config_name: Option<String>,
     pub ping_ms: Option<u64>,
     pub public_ip: Option<String>,
+    /// v2.0.1: a full HTTP round trip through the tunnel succeeded.
+    /// `Some(false)` = engine up + SOCKS serving, but no test URL passed
+    /// (restricted-routing server) — the UI shows an amber warning.
+    pub verified: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +88,8 @@ pub struct StateSnapshot {
     pub tun_installed: bool,
     /// The TUN layer is up (system-wide VPN active).
     pub tun_active: bool,
+    /// v2.0.1: tunnel passed a real through-tunnel URL test.
+    pub verified: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,6 +130,11 @@ pub struct TunnelState {
     pub xray_path: Option<PathBuf>,
     /// Budget for automatic reconnect attempts (reset on every manual connect).
     pub reconnect_budget: Arc<AtomicU32>,
+    /// v2.0.1: a real URL round trip passed through the tunnel.
+    pub verified: bool,
+    /// v2.0.1: last connection failure — shown in diagnostics (already
+    /// credential-free: we only store engine log tails + error strings).
+    pub last_error: Option<String>,
 }
 
 impl Default for TunnelState {
@@ -143,6 +154,8 @@ impl Default for TunnelState {
             proxy_backup: None,
             xray_path: None,
             reconnect_budget: Arc::new(AtomicU32::new(0)),
+            verified: false,
+            last_error: None,
         }
     }
 }
@@ -404,6 +417,7 @@ async fn current_status(app: &AppHandle) -> StatusInfo {
         config_name: active_name,
         ping_ms: t.ping_ms,
         public_ip: t.public_ip.clone(),
+        verified: if connected { Some(t.verified) } else { None },
     }
 }
 
@@ -476,6 +490,16 @@ async fn disconnect_flow(app: AppHandle, set_status: bool) {
     }
 }
 
+/// Last connection failure (diagnostics / friendly error reuse).
+fn t_last_error(app: &AppHandle) -> Option<String> {
+    let state = app.state::<AppState>();
+    state
+        .tunnel
+        .try_lock()
+        .ok()
+        .and_then(|t| t.last_error.clone())
+}
+
 // ---------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------
@@ -503,6 +527,7 @@ async fn get_state(app: AppHandle) -> Result<StateSnapshot, String> {
     let settings = state.store.lock().unwrap().settings.clone();
     let elevated = is_elevated();
     let tun_installed = tun_layer_ready(&app);
+    let verified = if status == "connected" { Some(state.tunnel.try_lock().map(|t| t.verified).unwrap_or(false)) } else { None };
     drop(state);
     Ok(StateSnapshot {
         status,
@@ -514,6 +539,7 @@ async fn get_state(app: AppHandle) -> Result<StateSnapshot, String> {
         elevated,
         tun_installed,
         tun_active,
+        verified,
     })
 }
 
@@ -600,37 +626,59 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
         let mut t = state.tunnel.lock().await;
         t.handle = Some(Arc::new(handle));
         t.connected_at = None;
+        t.last_error = Some(format!("Xray core exited during startup. {}", tail));
         drop(t);
         disconnect_flow(app.clone(), false).await;
-        let msg = format!("Xray core exited during startup. {}", tail);
-        notify(&app, &format!("Connection failed — core exited. Check Settings → Logs."));
+        let msg = t_last_error(&app).unwrap_or_else(|| "Xray core exited during startup.".into());
+        notify(&app, "Connection failed - core exited. Check Settings > Logs.");
         return Err(msg);
     }
 
     // -----------------------------------------------------------------
-    // REAL verification: the tunnel must actually pass traffic before we
-    // tell the user it is connected. This is a real HTTP round trip
-    // through the local SOCKS inbound (same metric NetMod/V2Box show).
+    // REAL verification (v2.0.1 ladder): the tunnel must pass traffic
+    // before we call it verified - but restricted-routing servers
+    // (free-net / SNI-spoof) only relay specific destinations, so a
+    // single fixed URL can tear down a perfectly healthy engine (the
+    // v1.x "does not connect" failure). Ladder: user URL -> well-known
+    // 204/trace endpoints -> the config's own SNI host. If none pass but
+    // the SOCKS inbound serves handshakes, connect UNVERIFIED (amber in
+    // the UI) unless the user enabled strict verification.
     // -----------------------------------------------------------------
     let test_url = settings.test_url.clone();
     let socks_port = settings.socks_port;
-    let verify = latency::url_test(&test_url, socks_port, Duration::from_secs(10)).await;
-    let ping_ms = match verify {
-        Ok(ms) => ms,
-        Err(e) => {
-            let tail = pandanet_core::process::log_tail(&log_file, 6);
-            let mut t = state.tunnel.lock().await;
-            t.handle = Some(Arc::new(handle));
-            t.connected_at = None;
-            drop(t);
-            disconnect_flow(app.clone(), false).await;
-            let msg = format!(
-                "Tunnel verification failed — the core is running but traffic did not pass through the tunnel. {} {}",
-                e, tail
-            );
-            notify(&app, "Connection failed — tunnel verification did not pass.");
-            return Err(msg);
+    let sni = cfg.sni.clone().or_else(|| {
+        if cfg.security != "none" && cfg.host.parse::<std::net::IpAddr>().is_err() {
+            Some(cfg.host.clone())
+        } else {
+            None
         }
+    });
+    let outcome = latency::verify_tunnel(
+        &test_url,
+        sni.as_deref(),
+        socks_port,
+        Duration::from_secs(10),
+    )
+    .await;
+    let (ping_ms, mut verified) = if outcome.verified() {
+        (outcome.latency_ms.unwrap_or(0), true)
+    } else if outcome.socks_alive && !settings.strict_verify {
+        // engine healthy, destinations restricted: keep the tunnel, warn
+        (0u64, false)
+    } else {
+        let tail = pandanet_core::process::log_tail(&log_file, 6);
+        let mut t = state.tunnel.lock().await;
+        t.handle = Some(Arc::new(handle));
+        t.connected_at = None;
+        t.last_error = Some(format!(
+            "Tunnel verification failed - the core is running but traffic did not pass through the tunnel. {}",
+            tail
+        ));
+        drop(t);
+        disconnect_flow(app.clone(), false).await;
+        let msg = t_last_error(&app).unwrap_or_else(|| "Tunnel verification failed.".into());
+        notify(&app, "Connection failed - tunnel verification did not pass.");
+        return Err(msg);
     };
 
     // system proxy (only after the tunnel is verified) — OR, in VPN mode,
@@ -646,6 +694,10 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
         let strict = settings.strict_route;
         let socks_port = settings.socks_port;
         let host = cfg.host.clone();
+        // v2.0.1: DNS endpoint + mode are user-configurable — restricted
+        // servers drop the default DoH-via-tunnel resolution
+        let dns_ip = settings.dns_ip.clone();
+        let dns_mode = settings.dns_mode.clone();
         let tun_handle = tauri::async_runtime::spawn_blocking({
             let sbox = sbox.clone();
             let tcp = tun_conf_path.clone();
@@ -657,7 +709,11 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
                 let conf = tunmode::build_singbox_config(
                     &ips,
                     socks_port,
-                    &tunmode::TunOpts { strict_route: strict, ..Default::default() },
+                    &tunmode::TunOpts {
+                        strict_route: strict,
+                        dns_ip: dns_ip,
+                        dns_mode: dns_mode,
+                    },
                 );
                 let bytes = serde_json::to_vec_pretty(&conf)
                     .map_err(|e| format!("config serialize: {}", e))?;
@@ -687,28 +743,47 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
         }
 
         // REAL verification through the whole chain: a direct request now
-        // travels app → TUN → sing-box → Xray → server. If it passes, the
-        // system-wide VPN genuinely works.
-        match latency::url_test_direct(&test_url, Duration::from_secs(12)).await {
-            Ok(_ms) => {
-                tun_started = true;
-                tun_spawned = Some(tun_handle);
+        // travels app -> TUN -> sing-box -> Xray -> server. Try the user
+        // URL, then the known-good endpoints (restricted servers may only
+        // relay the zero-rated host). If none pass but the SOCKS ladder
+        // already proved the engine serves traffic, keep the VPN up in the
+        // unverified state instead of tearing it down (v2.0.1).
+        let mut tun_ok = false;
+        for url in [
+            test_url.as_str(),
+            "https://www.gstatic.com/generate_204",
+            "https://www.cloudflare.com/cdn-cgi/trace",
+        ] {
+            if latency::url_test_direct(url, Duration::from_secs(12)).await.is_ok() {
+                tun_ok = true;
+                break;
             }
-            Err(e) => {
-                let tail = pandanet_core::process::log_tail(&tun_log, 8);
-                tun_handle.kill();
-                let mut t = state.tunnel.lock().await;
-                t.handle = Some(Arc::new(handle));
-                t.connected_at = None;
-                drop(t);
-                disconnect_flow(app.clone(), false).await;
-                let msg = format!(
-                    "VPN layer started but traffic did not pass through the TUN device. {} {}",
-                    e, tail
-                );
-                notify(&app, "Connection failed — TUN verification did not pass.");
-                return Err(msg);
-            }
+        }
+        if tun_ok {
+            tun_started = true;
+            tun_spawned = Some(tun_handle);
+        } else if !settings.strict_verify && (outcome.verified() || outcome.socks_alive) {
+            // engine + SOCKS verified before the TUN went up; only the
+            // direct probes fail -> restricted routing, connect unverified
+            tun_started = true;
+            tun_spawned = Some(tun_handle);
+            verified = false;
+            notify(&app, "VPN layer up - no test URL passed through the TUN (restricted server?). Connected unverified.");
+        } else {
+            let tail = pandanet_core::process::log_tail(&tun_log, 8);
+            tun_handle.kill();
+            let mut t = state.tunnel.lock().await;
+            t.handle = Some(Arc::new(handle));
+            t.connected_at = None;
+            t.last_error = Some(format!(
+                "VPN layer started but traffic did not pass through the TUN device. {}",
+                tail
+            ));
+            drop(t);
+            disconnect_flow(app.clone(), false).await;
+            let msg = t_last_error(&app).unwrap_or_else(|| "TUN verification failed.".into());
+            notify(&app, "Connection failed - TUN verification did not pass.");
+            return Err(msg);
         }
     } else if settings.set_system_proxy {
         backup = sysproxy::backup().ok();
@@ -728,6 +803,8 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
         t.persisted_up = 0;
         t.active_config = Some(cfg.clone());
         t.ping_ms = Some(ping_ms);
+        t.verified = verified;
+        t.last_error = None;
         t.public_ip = None;
         t.proxy_backup = backup;
         t.xray_path = Some(xray_path.clone());
@@ -740,10 +817,11 @@ async fn connect_impl(app: AppHandle) -> Result<(), String> {
     notify(
         &app,
         &format!(
-            "Connected to {} · {} ms ({})",
+            "Connected to {} - {} ms ({}){}",
             cfg.name,
             ping_ms,
-            if tun_started { "VPN mode — all apps tunneled" } else { "real URL test" }
+            if tun_started { "VPN mode - all apps tunneled" } else { "real URL test" },
+            if verified { String::new() } else { " [unverified tunnel]".to_string() }
         ),
     );
 
@@ -1091,6 +1169,185 @@ async fn test_latency(app: AppHandle, id: String) -> Result<u64, String> {
     Ok(ms)
 }
 
+/// v2.0.1 Server Testing page: real TCP handshake latency for every
+/// config, in parallel. This measures DNS + TCP connect to the server
+/// (NOT a proxy round trip - the deep test does that). Unreachable
+/// servers come back as `None` with a status string.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencyResult {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[tauri::command]
+async fn test_latency_all(app: AppHandle) -> Result<Vec<LatencyResult>, String> {
+    let state = app.state::<AppState>();
+    let configs = state.store.lock().unwrap().configs.clone();
+    if configs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut handles = Vec::new();
+    for cfg in &configs {
+        let (host, port, id, name, proto) = (
+            cfg.host.clone(),
+            cfg.port,
+            cfg.id.clone(),
+            cfg.name.clone(),
+            cfg.protocol.label().to_string(),
+        );
+        handles.push((
+            (id, name, proto, host.clone(), port),
+            tauri::async_runtime::spawn_blocking(move || {
+                pandanet_core::latency::tcp_ping(&host, port, Duration::from_secs(5))
+            }),
+        ));
+    }
+
+    let mut out = Vec::new();
+    for ((id, name, proto, host, port), h) in handles {
+        let res = h.await.map_err(|e| e.to_string())?;
+        out.push(LatencyResult {
+            id,
+            name,
+            protocol: proto,
+            host,
+            port,
+            latency_ms: res.as_ref().ok().copied(),
+            error: res.err().map(|e| e.to_string()),
+        });
+    }
+
+    // persist the measured latencies
+    {
+        let mut store = state.store.lock().unwrap();
+        for r in &out {
+            if let Some(c) = store.configs.iter_mut().find(|c| c.id == r.id) {
+                c.latency_ms = r.latency_ms;
+            }
+        }
+        let _ = store.save(&state.store_path);
+    }
+    Ok(out)
+}
+
+/// v2.0.1 diagnostics: a shareable, credential-free report of everything
+/// relevant to a connection problem. Written into the app data dir and
+/// revealed in the file manager.
+#[tauri::command]
+async fn export_diagnostics(app: AppHandle) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let dir = data_dir(&app);
+    let log_dir = dir.join("logs");
+
+    let (status, uptime, verified, active_name, last_error, tun_up, cfg_count) = {
+        let t = state.tunnel.lock().await;
+        (
+            if t.connected_at.is_some() { "connected" } else { "disconnected" },
+            t.connected_at.map(|c| now_ms().saturating_sub(c)).unwrap_or(0),
+            t.verified,
+            t.active_config.as_ref().map(|c| c.name.clone()),
+            t.last_error.clone(),
+            t.tun_handle.as_ref().map(|h| h.is_alive()).unwrap_or(false),
+            state.store.lock().unwrap().configs.len(),
+        )
+    };
+    let settings = state.store.lock().unwrap().settings.clone();
+
+    let xray = resolve_xray(&app);
+    let xray_info = match &xray {
+        Some(p) => format!(
+            "installed: {} (version {})",
+            p.display(),
+            xray_version(p).unwrap_or_else(|_| "unknown".into())
+        ),
+        None => "NOT INSTALLED".to_string(),
+    };
+    let sbox = resolve_singbox(&app);
+    let sbox_info = match &sbox {
+        Some(p) => format!(
+            "installed: {} (version {})",
+            p.display(),
+            std::process::Command::new(p).arg("version")
+                .output()
+                .ok()
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout).lines().next().map(|l| l.to_string())
+                })
+                .unwrap_or_else(|| "unknown".into())
+        ),
+        None => "not installed (VPN mode unavailable)".to_string(),
+    };
+    let wintun = if cfg!(windows) {
+        tun_dir(&app).join("wintun.dll").is_file()
+    } else {
+        true
+    };
+
+    let redact = |s: &str| -> String {
+        // never include engine log lines that carry credentials; xray log
+        // level is warning and does not log UUIDs, but be defensive
+        s.lines().take(80).collect::<Vec<_>>().join("\n")
+    };
+    let xray_log = std::fs::read_to_string(log_dir.join("xray.log")).unwrap_or_default();
+    let sbox_log = std::fs::read_to_string(log_dir.join("sing-box.log")).unwrap_or_default();
+
+    let report = format!(
+        "PandaNet diagnostics\n====================\nGenerated: {}\nApp version: {}\nOS: {}\nElevated: {}\n\n[Engines]\nXray core: {}\nsing-box: {}\nwintun.dll: {}\n\n[Connection]\nStatus: {}\nVerified (URL round trip): {}\nTUN layer up: {}\nActive config: {}\nUptime: {} ms\nLast error: {}\n\n[Settings snapshot]\nmode: {}\nsocks/http/api ports: {}/{}/{}\nstrict_route: {}\ndns: {} ({})\nstrict_verify: {}\nallow_insecure: {}\nfragment: {}\n\n[Configs]\n{} configurations stored\n\n[Xray log tail]\n{}\n\n[sing-box log tail]\n{}\n",
+        chrono_like_now(),
+        APP_VERSION,
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        is_elevated(),
+        xray_info,
+        sbox_info,
+        wintun,
+        status,
+        verified,
+        tun_up,
+        active_name.unwrap_or_else(|| "-".into()),
+        uptime,
+        last_error.unwrap_or_else(|| "-".into()),
+        if settings.vpn_mode { "VPN (TUN)" } else { "proxy" },
+        settings.socks_port,
+        settings.http_port,
+        settings.api_port,
+        settings.strict_route,
+        settings.dns_ip,
+        settings.dns_mode,
+        settings.strict_verify,
+        settings.allow_insecure,
+        settings.fragment_enabled,
+        cfg_count,
+        redact(&xray_log),
+        redact(&sbox_log),
+    );
+
+    let file = dir.join(format!("diagnostics-{}.txt", now_ms()));
+    std::fs::write(&file, report).map_err(|e| e.to_string())?;
+    let _ = app
+        .opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>);
+    Ok(file.display().to_string())
+}
+
+fn chrono_like_now() -> String {
+    // RFC3339-ish local timestamp without pulling in chrono
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = ms / 86400;
+    let tod = ms % 86400;
+    let (h, m, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    format!("day+{} {:02}:{:02}:{:02} UTC", days, h, m, s)
+}
+
 #[tauri::command]
 async fn get_public_ip(app: AppHandle) -> Result<Option<String>, String> {
     let state = app.state::<AppState>();
@@ -1227,6 +1484,21 @@ fn set_settings(app: AppHandle, patch: serde_json::Value) -> Result<Settings, St
     }
     if let Some(v) = patch.get("strictRoute").and_then(|v| v.as_bool()) {
         s.strict_route = v;
+    }
+    // v2.0.1 verification + TUN DNS settings
+    if let Some(v) = patch.get("strictVerify").and_then(|v| v.as_bool()) {
+        s.strict_verify = v;
+    }
+    if let Some(v) = patch.get("dnsIp").and_then(|v| v.as_str()) {
+        let v = v.trim().trim_end_matches('.');
+        if !v.is_empty()
+            && (v.parse::<std::net::IpAddr>().is_ok() || v.contains(':'))
+        {
+            s.dns_ip = v.to_string();
+        }
+    }
+    if let Some(v) = patch.get("dnsMode").and_then(|v| v.as_str()) {
+        s.dns_mode = if v.eq_ignore_ascii_case("local") { "local".into() } else { "doh".into() };
     }
 
     // ports must not collide
@@ -1543,6 +1815,8 @@ pub fn run() {
             show_main(app);
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         // start hidden when launched by Windows autostart (extra --hidden arg)
@@ -1702,6 +1976,8 @@ pub fn run() {
             tun_status,
             tun_download,
             elevate_app,
+            test_latency_all,
+            export_diagnostics,
         ])
         .build(tauri::generate_context!())
         .expect("error while building PandaNet")

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
   Download,
+  Stethoscope,
+  RefreshCcw,
   FolderOpen,
   RefreshCw,
   Cpu,
@@ -28,6 +30,8 @@ export default function SettingsPage() {
     backend,
     toast,
     elevated,
+    exportDiagnostics,
+    appVersion,
     tunInstalled,
     tunActive,
     vpnPhase,
@@ -73,6 +77,79 @@ export default function SettingsPage() {
 
   const save = (patch: Parameters<typeof saveSettings>[0]) =>
     saveSettings(patch).catch((e) => toast("err", String((e as Error).message ?? e)));
+
+  // ---------------- v2.0.1: signed auto-update ----------------
+  type UpdateState = {
+    status: "idle" | "checking" | "available" | "downloading" | "ready";
+    version: string | null;
+    notes: string | null;
+    pct: number | null;
+    received: number | null;
+    total: number | null;
+  };
+  const [updateState, setUpdateState] = useState<UpdateState>({
+    status: "idle",
+    version: null,
+    notes: null,
+    pct: null,
+    received: null,
+    total: null,
+  });
+
+  const runUpdateCheck = async () => {
+    if (backend.kind !== "tauri") {
+      toast("info", "Updates work in the installed PandaNet app");
+      return;
+    }
+    setUpdateState({ status: "checking", version: null, notes: null, pct: null, received: null, total: null });
+    try {
+      const { check } = await import("@tauri-apps/plugin-updater");
+      const upd = await check();
+      if (!upd) {
+        setUpdateState({ status: "idle", version: null, notes: null, pct: null, received: null, total: null });
+        toast("ok", "You are on the latest version");
+        return;
+      }
+      setUpdateState({ status: "available", version: upd.version, notes: upd.body ?? null, pct: 0, received: 0, total: upd.currentVersion ? null : null });
+      setUpdateState((st) => ({ ...st, status: "downloading", pct: 0 }));
+      let received = 0;
+      let total = 0;
+      await upd.downloadAndInstall((event) => {
+        switch (event.event) {
+          case "Started":
+            total = event.data.contentLength ?? 0;
+            break;
+          case "Progress":
+            received += event.data.chunkLength;
+            setUpdateState((st) => ({
+              ...st,
+              received,
+              total: total || null,
+              pct: total ? Math.min(100, (received / total) * 100) : null,
+            }));
+            break;
+          case "Finished":
+            setUpdateState((st) => ({ ...st, status: "ready", pct: 100 }));
+            break;
+        }
+      });
+      setUpdateState((st) => ({ ...st, status: "ready", pct: 100 }));
+    } catch (e) {
+      const msg = String((e as Error).message ?? e);
+      setUpdateState({ status: "idle", version: null, notes: null, pct: null, received: null, total: null });
+      // signature/verification failures must be loud, never silent
+      toast("err", msg.toLowerCase().includes("signature") ? `Update rejected: ${msg}` : `Update check failed: ${msg}`);
+    }
+  };
+
+  const relaunchApp = async () => {
+    try {
+      const { relaunch } = await import("@tauri-apps/plugin-process");
+      await relaunch();
+    } catch (e) {
+      toast("err", `Close and reopen PandaNet to finish the update (${String((e as Error).message ?? e)})`);
+    }
+  };
 
   return (
     <div className="page">
@@ -483,6 +560,52 @@ export default function SettingsPage() {
             />
           </div>
         </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Strict tunnel verification</div>
+            <div className="setting-desc">
+              When on, a connection only counts as successful if a real web request passes through the tunnel.
+              When off (recommended), servers that only relay specific destinations still connect — the dashboard
+              shows an amber UNVERIFIED chip so you always know the real state.
+            </div>
+          </div>
+          <div className="setting-control">
+            <Toggle on={settings.strictVerify} onChange={(v) => void save({ strictVerify: v })} />
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">VPN-mode DNS</div>
+            <div className="setting-desc">
+              <b>Encrypted (DoH)</b> resolves every domain through the tunnel — the ISP never sees a query.
+              <b> Direct (UDP)</b> is the fallback for servers that only relay port-443 traffic and drop the DoH
+              endpoint: queries go to the resolver below, straight out (domains visible to the ISP, traffic still
+              encrypted).
+            </div>
+          </div>
+          <div className="setting-control" style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <select
+              className="input"
+              style={{ width: 150 }}
+              value={settings.dnsMode}
+              onChange={(e) => void save({ dnsMode: e.target.value as "doh" | "local" })}
+            >
+              <option value="doh">Encrypted (DoH)</option>
+              <option value="local">Direct (UDP)</option>
+            </select>
+            <input
+              className="input"
+              style={{ width: 120 }}
+              value={settings.dnsIp}
+              spellCheck={false}
+              title="Resolver / DoH server IP"
+              onChange={(e) => {
+                const v = e.target.value.trim();
+                if (v) void save({ dnsIp: v });
+              }}
+            />
+          </div>
+        </div>
       </div>
 
       {/* ---------- App behaviour ---------- */}
@@ -546,6 +669,95 @@ export default function SettingsPage() {
           </div>
           <div className="setting-control">
             <Toggle on={settings.minimizeToTray} onChange={(v) => void save({ minimizeToTray: v })} />
+          </div>
+        </div>
+      </div>
+
+      {/* ---------- Updates (v2.0.1) ---------- */}
+      <div className="section-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <RefreshCcw size={15} /> Updates
+      </div>
+      <div className="settings-group glass">
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">
+              Check for updates
+              <span className="latency-badge">installed v{appVersion}</span>
+            </div>
+            <div className="setting-desc">
+              Updates are downloaded from the public <b>PandaNet-Releases</b> repository and are cryptographically
+              signed — a package without a valid signature is rejected. Your saved configs and usage statistics
+              survive every update.
+            </div>
+            {updateState.status === "available" && updateState.version && (
+              <div className="setting-desc" style={{ color: "var(--ok, #34d399)" }}>
+                Update available: <b>v{updateState.version}</b>
+                {updateState.notes ? <span style={{ color: "var(--dim)" }}> — {updateState.notes.slice(0, 140)}</span> : null}
+              </div>
+            )}
+            {updateState.status === "downloading" && (
+              <>
+                <div className="progress">
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${updateState.pct ?? 4}%` }}
+                  />
+                </div>
+                <div className="progress-text">
+                  {updateState.received != null && updateState.total
+                    ? `${(updateState.received / 1048576).toFixed(1)} / ${(updateState.total / 1048576).toFixed(1)} MB`
+                    : "downloading…"}
+                </div>
+              </>
+            )}
+            {updateState.status === "ready" && (
+              <div className="setting-desc" style={{ color: "var(--ok, #34d399)" }}>
+                Update downloaded and verified — restart PandaNet to finish installing.
+              </div>
+            )}
+          </div>
+          <div className="setting-control">
+            {updateState.status === "ready" ? (
+              <button className="btn btn-primary btn-sm" onClick={() => void relaunchApp()}>
+                Restart now
+              </button>
+            ) : (
+              <button
+                className="btn btn-ghost btn-sm"
+                onClick={() => void runUpdateCheck()}
+                disabled={updateState.status === "checking" || updateState.status === "downloading"}
+              >
+                {updateState.status === "checking" ? <span className="spin" /> : <RefreshCcw />}
+                {updateState.status === "checking"
+                  ? "Checking…"
+                  : updateState.status === "downloading"
+                    ? "Downloading…"
+                    : "Check for updates"}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* ---------- Diagnostics (v2.0.1) ---------- */}
+      <div className="section-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <Stethoscope size={15} /> Diagnostics
+      </div>
+      <div className="settings-group glass">
+        <div className="setting-row">
+          <div className="setting-info">
+            <div className="setting-name">Export diagnostics report</div>
+            <div className="setting-desc">
+              Writes a shareable text file with the app + engine versions, connection state, settings snapshot and
+              the last engine log tails — <b>credentials are never included</b>. The folder containing the report
+              opens automatically.
+            </div>
+          </div>
+          <div className="setting-control">
+            <button className="btn btn-ghost btn-sm" onClick={() => void exportDiagnostics().catch((e) => toast("err", String(e)))}>
+              <Stethoscope />
+              Export report
+            </button>
           </div>
         </div>
       </div>

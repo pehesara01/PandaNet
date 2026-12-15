@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  LatencyResult,
   CoreInfo,
   CoreProgress,
   ServerConfig,
@@ -9,6 +10,8 @@ import type {
   SubscriptionInfo,
   UsageData,
 } from "./types";
+
+export type { LatencyResult };
 
 export type Unlisten = () => void;
 
@@ -44,6 +47,10 @@ export interface Backend {
   tunStatus(): Promise<boolean>;
   tunDownload(): Promise<void>;
   elevateApp(): Promise<void>;
+
+  // v2.0.1 server testing + diagnostics
+  testLatencyAll(): Promise<LatencyResult[]>;
+  exportDiagnostics(): Promise<string>;
 
   onStatus(cb: (info: StatusInfo) => void): Promise<Unlisten>;
   onStats(cb: (stats: StatsInfo) => void): Promise<Unlisten>;

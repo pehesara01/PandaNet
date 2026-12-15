@@ -30,6 +30,15 @@ export default function ConnectPage({ onNav }: { onNav: (p: PageId) => void }) {
         <div className={`status-pill ${st}`}>
           <span className="status-dot" />
           {statusLabel}
+          {st === "connected" && status.verified === false && (
+            <span
+              className="vpn-chip"
+              style={{ background: "rgba(251,191,36,.14)", borderColor: "rgba(251,191,36,.35)", color: "#fcd34d" }}
+              title="The engine is up and serving, but no test URL passed through the tunnel — typical for servers that only relay specific destinations. Traffic to allowed hosts still works."
+            >
+              UNVERIFIED
+            </span>
+          )}
           {tunActive && st === "connected" && (
             <span className="vpn-chip" title="System-wide VPN — every app is tunneled">
               <ShieldCheck size={11} />

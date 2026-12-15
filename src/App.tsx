@@ -7,10 +7,12 @@ import UsagePage from "./pages/UsagePage";
 import StorePage from "./pages/StorePage";
 import GuidesPage from "./pages/GuidesPage";
 import SettingsPage from "./pages/SettingsPage";
+import TestingPage from "./pages/TestingPage";
+import AboutPage from "./pages/AboutPage";
 import Modal from "./components/Modal";
 import { AppProvider, useApp } from "./state/AppContext";
 
-export type PageId = "connect" | "configs" | "usage" | "store" | "guides" | "settings";
+export type PageId = "connect" | "configs" | "testing" | "usage" | "store" | "guides" | "settings" | "about";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -81,6 +83,8 @@ function Titlebar({ page }: { page: PageId }) {
   }, [toast, status.publicIp]);
 
   const titles: Record<PageId, string> = {
+    testing: "Server Testing",
+    about: "About",
     connect: "Connect",
     configs: "Configs",
     usage: "Usage",
@@ -228,6 +232,8 @@ function Shell() {
           <div className="page-scroll" key={page}>
             {page === "connect" && <ConnectPage onNav={setPage} />}
             {page === "configs" && <ConfigsPage />}
+            {page === "testing" && <TestingPage />}
+            {page === "about" && <AboutPage />}
             {page === "usage" && <UsagePage />}
             {page === "store" && <StorePage />}
             {page === "guides" && <GuidesPage />}

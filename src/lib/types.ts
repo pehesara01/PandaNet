@@ -21,6 +21,8 @@ export interface StatusInfo {
   configName: string | null;
   pingMs: number | null;
   publicIp: string | null;
+  /** v2.0.1: null = not connected, true = URL round trip through the tunnel passed, false = engine up but no URL passed (restricted server) */
+  verified: boolean | null;
 }
 
 export interface StatsInfo {
@@ -60,6 +62,10 @@ export interface AppSettings {
   // v1.4 VPN (TUN) mode
   vpnMode: boolean;
   strictRoute: boolean;
+  // v2.0.1
+  strictVerify: boolean;
+  dnsIp: string;
+  dnsMode: "doh" | "local";
 }
 
 export interface SubscriptionInfo {
@@ -103,6 +109,7 @@ export interface StateSnapshot {
   elevated: boolean;
   tunInstalled: boolean;
   tunActive: boolean;
+  verified: boolean | null;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -132,7 +139,21 @@ export const DEFAULT_SETTINGS: AppSettings = {
   notifications: true,
   vpnMode: false,
   strictRoute: true,
+  strictVerify: false,
+  dnsIp: "1.1.1.1",
+  dnsMode: "doh",
 };
+
+/** v2.0.1 Server Testing: one real TCP handshake latency result. */
+export interface LatencyResult {
+  id: string;
+  name: string;
+  protocol: string;
+  host: string;
+  port: number;
+  latencyMs: number | null;
+  error: string | null;
+}
 
 export type VpnPhase = "idle" | "downloading" | "elevating" | "switching";
 

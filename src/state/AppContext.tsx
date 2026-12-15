@@ -13,6 +13,7 @@ import { MockBackend } from "../lib/mock-backend";
 import { TauriBackend } from "../lib/tauri-backend";
 import type {
   AppSettings,
+  LatencyResult,
   CoreInfo,
   CoreProgress,
   ServerConfig,
@@ -74,6 +75,9 @@ interface AppCtx {
   selectConfig: (id: string) => Promise<void>;
   testLatency: (id: string) => Promise<void>;
   testAll: () => Promise<void>;
+  // v2.0.1
+  testLatencyAll: () => Promise<LatencyResult[]>;
+  exportDiagnostics: () => Promise<string>;
   saveSettings: (patch: Partial<AppSettings>) => Promise<void>;
   coreDownload: () => Promise<void>;
   openLogs: () => Promise<void>;
@@ -102,6 +106,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     configName: null,
     pingMs: null,
     publicIp: null,
+    verified: null,
   });
   const [stats, setStats] = useState<StatsInfo>({
     downBps: 0,
@@ -407,6 +412,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [backend, configs]);
 
+  // v2.0.1: batch TCP latency test + diagnostics export (passthrough —
+  // TestingPage owns the results state)
+  const testLatencyAll = useCallback(() => backend.testLatencyAll(), [backend]);
+  const exportDiagnostics = useCallback(
+    async () => {
+      const p = await backend.exportDiagnostics();
+      toast("ok", p ? `Diagnostics written to ${p}` : "Diagnostics exported");
+      return p;
+    },
+    [backend, toast],
+  );
+
   const saveSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
       const next = await backend.setSettings(patch);
@@ -488,6 +505,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       selectConfig,
       testLatency,
       testAll,
+      testLatencyAll,
+      exportDiagnostics,
       saveSettings,
       coreDownload,
       openLogs,
@@ -530,6 +549,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       selectConfig,
       testLatency,
       testAll,
+      testLatencyAll,
+      exportDiagnostics,
       saveSettings,
       coreDownload,
       openLogs,
